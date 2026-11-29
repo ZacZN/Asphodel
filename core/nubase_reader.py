@@ -316,6 +316,100 @@ def index_by_name(df, electrons):
 
 
 # ---------------------------------------------------------------------------
+# Half-lives (NUBASE2020 T, unit T and dT columns)
+# ---------------------------------------------------------------------------
+
+_YEAR_S = 365.2422 * 86400.0                # NUBASE2020: 1 y = 365.2422 d
+HALF_LIFE_UNITS_S = {
+    "ys": 1e-24, "zs": 1e-21, "as": 1e-18, "fs": 1e-15, "ps": 1e-12, "ns": 1e-9,
+    "us": 1e-6, "µs": 1e-6, "ms": 1e-3, "s": 1.0, "m": 60.0, "min": 60.0,
+    "h": 3600.0, "d": 86400.0, "y": _YEAR_S, "ky": 1e3 * _YEAR_S, "My": 1e6 * _YEAR_S,
+    "Gy": 1e9 * _YEAR_S, "Ty": 1e12 * _YEAR_S, "Py": 1e15 * _YEAR_S, "Ey": 1e18 * _YEAR_S,
+    "Zy": 1e21 * _YEAR_S, "Yy": 1e24 * _YEAR_S,
+}
+_HL_RE = re.compile(r"^\s*([<>~]?=?)\s*([0-9.]+(?:[eE][-+]?\d+)?)\s*(#?)\s*([A-Za-zµ]*)\s*$")
+
+
+def parse_half_life(text, unit=""):
+    """One NUBASE-style half-life string -> dict, or None if it holds no number.
+
+    text  "2.6", "11#", ">20", "~5", or with the unit attached (">300ns"; the
+          dT column puts limits there).  unit: the unit if not in text.
+    Returns {"value_s", "relation": "=" | ">" | "<" | "~", "systematics": bool}.
+    """
+    m = _HL_RE.match(str(text or ""))
+    if not m:
+        return None
+    rel, num, sharp, u = m.groups()
+    u = u or unit or "s"
+    if u not in HALF_LIFE_UNITS_S:
+        return None
+    return {"value_s": float(num) * HALF_LIFE_UNITS_S[u],
+            "relation": {"": "=", ">=": ">", "<=": "<"}.get(rel, rel[:1]),
+            "systematics": bool(sharp)}
+
+
+@lru_cache(maxsize=1)
+def _half_life_table():
+    """{nuclide: (T, unit, dT)} from nubase_4.mas20, nuclide like "186Hf" or "m186Hf"."""
+    table = {}
+    with open(_NUBASE_FILE, encoding="latin-1") as fh:
+        for line in fh:
+            if line.startswith("#") or len(line) < 80:
+                continue
+            name = line[11:16].strip()
+            flag = line[16:17].strip()
+            table[flag + name] = (line[69:78].strip(), line[78:80].strip(), line[81:88].strip())
+    return table
+
+
+def half_life(nuclide):
+    """NUBASE2020 half-life of a nuclide ("186Hf", "m186Hf"; an ion name such as
+    "m186Hf72+" also works: the charge is ignored).
+
+    Returns None if the nuclide is not in NUBASE, else a dict:
+      text        the NUBASE entry as written, e.g. "2.6 m 1.2"
+      status      "value" | "stable" | "particle unstable" | "unknown"
+      value_s     half-life in s (the bound for a limit), or None
+      err_s       uncertainty in s, or None (none given, limit or approximate)
+      relation    "=" | ">" | "<" | "~"
+      systematics True when the value is a NUBASE estimate from systematics (#)
+      extra       a second limit given in the dT column (e.g. ">300 ns" next to
+                  a systematics value), as {"value_s", "relation"}, or None
+    """
+    key = re.sub(r"\d+\+$", "", str(nuclide).strip())
+    row = _half_life_table().get(key)
+    if row is None:
+        return None
+    t, unit, dt = row
+    out = {"text": " ".join(x for x in (t, unit, dt) if x), "status": "unknown",
+           "value_s": None, "err_s": None, "relation": "=", "systematics": False,
+           "extra": None}
+    if t == "stbl":
+        out["status"] = "stable"
+        return out
+    if t == "p-unst":
+        out["status"] = "particle unstable"
+        return out
+    main = parse_half_life(t, unit)
+    if main is None:
+        # no T value: a limit may still be given in the dT column ("<260ns")
+        lim = parse_half_life(dt) if dt else None
+        if lim is not None and lim["relation"] in "<>":
+            out.update(lim, status="value")
+        return out
+    out.update(main, status="value")
+    unc = parse_half_life(dt, unit) if dt else None
+    if unc is not None:
+        if unc["relation"] == "=" and main["relation"] == "=":
+            out["err_s"] = unc["value_s"]
+            out["systematics"] = out["systematics"] or unc["systematics"]
+        elif unc["relation"] in "<>":
+            out["extra"] = {"value_s": unc["value_s"], "relation": unc["relation"]}
+    return out
+
+
+# ---------------------------------------------------------------------------
 # Spectrum loading
 # ---------------------------------------------------------------------------
 

@@ -88,6 +88,11 @@ Saving a fit
   Bateman / joint fit the parent and daughter half-lives each go to their own
   ion): core/logbook_dialog.py, core/results_logbook.py.
 
+  "Compare with Known" (top right; standard fits whose title names an ion)
+  opens a window plotting the fitted c.o.m. half-life next to the known one,
+  each with its ±1σ band: NUBASE2020 by default, or a value typed into the
+  window, which replaces it (spectrogram/halflife_compare.py).
+
 Example
 -------
   # Simple decay
@@ -1020,7 +1025,7 @@ def _settings_items(record):
 def logbook_spec(record):
     """What the "Save to Log Book" popout (core/logbook_dialog.py) offers for a fit."""
     label = record.get("label") or ""
-    ions = ["".join(m.groups()[:3]) + m.group(4) + "+" for m in _ION_RE.finditer(label)]
+    ions = label_ions(label)
     harm = _HARM_RE.search(label)
     res = record.get("result", {})
     hls = res.get("half_lives", {})
@@ -1053,7 +1058,8 @@ def _figure_png(fig):
     """The figure as a PNG file (temporary), without the buttons."""
     import tempfile
     hidden = []
-    for attr in ("_save_fit_button", "_logbook_button", "_asphodel_output_button"):
+    for attr in ("_save_fit_button", "_logbook_button", "_asphodel_output_button",
+                 "_compare_button"):
         b = getattr(fig, attr, None)
         if b is not None and b.ax.get_visible():
             b.ax.set_visible(False)
@@ -1103,6 +1109,43 @@ def add_logbook_button(fig, record):
 
     btn.on_clicked(on_click)
     fig._logbook_button = btn                     # keep a reference (else it stops responding)
+    return btn
+
+
+def label_ions(label):
+    """Ion names in a fit title, in order: "m186Hf72+, h213" -> ["m186Hf72+"]."""
+    return ["".join(m.groups()[:3]) + m.group(4) + "+" for m in _ION_RE.finditer(label or "")]
+
+
+def add_compare_button(fig, record):
+    """'Compare with Known' button (top right) of a standard decay fit whose title
+    names an ion: opens halflife_compare.py's window (fitted vs known c.o.m.
+    half-life). No button for Bateman fits or titles without an ion."""
+    if record.get("mode") != "decay":
+        return None
+    ions = label_ions(record.get("label"))
+    if not ions:
+        return None
+    ax_btn = fig.add_axes([0.845, 0.945, 0.15, 0.045])
+    try:
+        ax_btn.set_in_layout(False)
+    except AttributeError:
+        pass
+    btn = Button(ax_btn, "Compare with Known", color="#fff4ec", hovercolor="#f57d15")
+    btn.label.set_fontsize(13)
+    windows = []
+
+    def on_click(_event):
+        try:
+            import halflife_compare
+            windows.append(halflife_compare.open_compare_window(
+                record, ions[0], format_title=format_title_mathtext))
+        except Exception as exc:
+            print(f"Could not open the half-life comparison: {exc}")
+
+    btn.on_clicked(on_click)
+    fig._compare_button = btn                     # keep a reference (else it stops responding)
+    fig._compare_windows = windows
     return btn
 
 
@@ -1340,6 +1383,7 @@ def plot_decay(time, intensity, time_fit, intensity_fit, popt, perr, model, reso
     if record is not None:
         add_save_button(fig, record)
         add_logbook_button(fig, record)
+        add_compare_button(fig, record)
     show_window()
 
     # Console summary
