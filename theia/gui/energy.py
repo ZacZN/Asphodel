@@ -14,8 +14,8 @@ from dash import ALL, html, Input, Output, State
 
 # the calculation itself is shared with the spectrogram (core/energy.py)
 from core.energy import (add_pick, calibrate, calibration_text, empty_state, fmt_pm,  # noqa: F401
-                         local_peak_fit, lookup_mass_excess, mass_excess_difference, pick_peak,
-                         status_text)
+                         free_pick, local_peak_fit, lookup_mass_excess, mass_excess_difference,
+                         parse_freq, pick_peak, set_calib_freq, set_pair_freq, status_text)
 from core.physics import build_ion_database
 
 from .common import ACCENT, ACCENT_PALE
@@ -65,10 +65,51 @@ def suggest_ions(key, f, n=6):
 _empty_energy = empty_state
 
 
+def _fbox(est, i):
+    """Value of the Frequency box of calibration point i."""
+    calib = est.get("calib") or []
+    return f"{calib[i]['f']:.1f}" if i < len(calib) else ""
+
+
+def _pair_rows(est):
+    """Rows of the pairs table; the last row ("New", only when calibrated)
+    takes a new pair typed in f_A / f_B (A = the clicked A if there is one)."""
+    rows = [{"pair": i, "f_A": round(p["a"]["f"], 1), "f_B": round(p["b"]["f"], 1),
+             "df": _fmt_pm(p["dfreq"], p["ddf"]), "de": _fmt_pm(p["de"], p["dde"], ".2f"),
+             "src": f"A: {p['a']['src']};  B: {p['b']['src']}"}
+            for i, p in enumerate(est.get("pairs") or [], start=1)]
+    if est.get("k") is not None:
+        pend = est.get("pending")
+        rows.append({"pair": "New", "f_A": round(pend["f"], 1) if pend else "", "f_B": "",
+                     "df": "", "de": "", "src": f"A: {pend['src']}" if pend else "type f_A and f_B"})
+    return rows
+
+
+def _table_edit(est, rows):
+    """The pairs table was edited: find the changed f_A / f_B cell."""
+    old = _pair_rows(est)
+    for i, row in enumerate(rows or []):
+        for col, side in (("f_A", "a"), ("f_B", "b")):
+            before = old[i].get(col) if i < len(old) else ""
+            now = row.get(col)
+            if str(now if now is not None else "").strip() == str(before).strip():
+                continue
+            try:
+                f = parse_freq(now)
+            except ValueError as exc:
+                return dict(est, msg=str(exc))
+            return set_pair_freq(est, i, side, f)
+    return est
+
+
 @app.callback(
     Output("energy-state", "data"),
     Output("energy-name-1", "value"),
     Output("energy-name-2", "value"),
+    Output("energy-f-in-1", "value"),
+    Output("energy-f-in-2", "value"),
+    Output("energy-table", "data"),
+    Output("energy-pick-mode", "value"),
     Input("energy-click", "data"),
     Input("energy-name-1", "value"),
     Input("energy-name-2", "value"),
@@ -77,61 +118,106 @@ _empty_energy = empty_state
     Input("btn-energy-reset", "n_clicks"),
     Input("btn-energy-clear-pairs", "n_clicks"),
     Input("sum-key", "data"),
+    Input("energy-pick-mode", "value"),
+    Input("energy-f-in-1", "value"),
+    Input("energy-f-in-2", "value"),
+    Input("energy-table", "data_timestamp"),
+    State("energy-table", "data"),
     State("energy-state", "data"),
     State("fit-state", "data"),
     State("fit-shape", "value"),
     prevent_initial_call=True,
 )
-def update_energy(click, name1, name2, _sugg, _cal, _reset, _clear, key, est, fit_state, shape):
+def update_energy(click, name1, name2, _sugg, _cal, _reset, _clear, key, mode, fin1, fin2, _ts,
+                  table, est, fit_state, shape):
     trig = dash.callback_context.triggered[0] if dash.callback_context.triggered else None
     nu = dash.no_update
     if trig is None:
-        return nu, nu, nu
+        return nu, nu, nu, nu, nu, nu, nu
     pid, val = trig["prop_id"], trig["value"]
     est = dict(est or _empty_energy())
     est["msg"] = ""
+
+    def out(e, n1=nu, n2=nu):
+        """New state + the boxes / table / mode that show it."""
+        return (e, n1, n2, _fbox(e, 0), _fbox(e, 1), _pair_rows(e),
+                "free" if e.get("free") else "snap")
+
     if pid.startswith("sum-key"):
         saved = _RESTORE_ENERGY.pop(key, None)          # saved last session
         if saved:
             names = saved.get("names") or ["", ""]
-            return dict(_empty_energy(), **(saved.get("state") or {})), names[0], names[1]
-        return _empty_energy(), "", ""
+            return out(dict(_empty_energy(), **(saved.get("state") or {})), names[0], names[1])
+        return out(dict(_empty_energy(), free=bool(est.get("free"))), "", "")
     if pid.startswith("btn-energy-reset"):
-        return _empty_energy(), "", ""
+        return out(dict(_empty_energy(), free=bool(est.get("free"))), "", "")
     if pid.startswith("btn-energy-clear-pairs"):
         est["pairs"], est["pending"] = [], None
-        return est, nu, nu
+        return out(est)
+    if pid.startswith("energy-pick-mode"):
+        if bool(est.get("free")) == (mode == "free"):
+            return nu, nu, nu, nu, nu, nu, nu
+        est["free"] = mode == "free"
+        return out(est)
     if '"energy-sugg"' in pid:
         if not val:
-            return nu, nu, nu
+            return nu, nu, nu, nu, nu, nu, nu
         idd = json.loads(pid.rsplit(".", 1)[0])
         if idd["peak"] == 1:
-            return nu, idd["name"], nu
-        return nu, nu, idd["name"]
+            return nu, idd["name"], nu, nu, nu, nu, nu
+        return nu, nu, idd["name"], nu, nu, nu, nu
     if pid.startswith("energy-name"):
         est["k"], est["dk"] = None, None              # names changed: recalibrate
-        return est, nu, nu
-
-    with _SUM_CACHE_LOCK:
-        cached = _SUM_CACHE.get(key)
-    if cached is None:
-        est["msg"] = "Sum the spectra first."
-        return est, nu, nu
-    ff, pp, sigma = cached
+        return out(est)
+    if pid.startswith("energy-f-in-"):
+        i = int(pid.split(".")[0].rsplit("-", 1)[1]) - 1
+        try:
+            f = parse_freq(fin1 if i == 0 else fin2)
+        except ValueError as exc:
+            est["msg"] = str(exc)
+            return out(est)
+        new = set_calib_freq(est, i, f)
+        if new is est or new == est:
+            return nu, nu, nu, nu, nu, nu, nu          # the box only shows the point
+        calib = new.get("calib") or []
+        if f is not None and i < len(calib) and not calib[i].get("suggest"):
+            calib[i] = dict(calib[i], suggest=suggest_ions(key, f))
+        return out(new)
+    if pid.startswith("energy-table"):
+        new = _table_edit(est, table)
+        if new == est:
+            return nu, nu, nu, nu, nu, nu, nu
+        return out(new)
 
     if pid.startswith("energy-click") and click:
-        try:
-            pk = pick_peak(ff, pp, sigma, float(click["x"]), fit_state, shape or "gauss")
-        except Exception as exc:
-            traceback.print_exc()
-            est["msg"] = f"Could not fit the peak there: {exc}"
-            return est, nu, nu
+        if est.get("free"):
+            # Any Position: the clicked frequency itself (xc = where the mouse
+            # was when a fitted peak was tapped)
+            x = click.get("xc", click["x"])
+            try:
+                pk = free_pick(float(x))
+            except Exception as exc:
+                est["msg"] = f"Could not use that position: {exc}"
+                return out(est)
+        else:
+            with _SUM_CACHE_LOCK:
+                cached = _SUM_CACHE.get(key)
+            if cached is None:
+                est["msg"] = "Sum the spectra first."
+                return out(est)
+            ff, pp, sigma = cached
+            try:
+                pk = pick_peak(ff, pp, sigma, float(click["x"]), fit_state, shape or "gauss")
+            except Exception as exc:
+                traceback.print_exc()
+                est["msg"] = f"Could not fit the peak there: {exc}"
+                return out(est)
         sugg = suggest_ions(key, pk["f"]) if est.get("k") is None else None
-        return add_pick(est, pk, sugg), nu, nu
+        return out(add_pick(est, pk, sugg))
 
     if pid.startswith("btn-energy-calibrate"):
-        return calibrate(est, name1, name2), nu, nu
-    return nu, nu, nu
+        return out(calibrate(est, name1, name2))
+    return nu, nu, nu, nu, nu, nu, nu
 
 
 @app.callback(
@@ -172,7 +258,6 @@ def toggle_suggestions(_b1, _b2, _rows, st1, st2):
     Output("energy-fwhm-1", "children"),
     Output("energy-fwhm-2", "children"),
     Output("energy-status", "children"),
-    Output("energy-table", "data"),
     Output("energy-panel", "style"),
     Input("energy-state", "data"),
     Input("energy-name-1", "value"),
@@ -229,13 +314,15 @@ def render_energy(est, name1, name2, on):
             return html.Span(f"✗ {exc}", style={"color": "#c0392b", "fontSize": "12px"})
 
     def freq(i):
+        """Uncertainty and source under the Frequency box."""
         if i >= len(calib):
-            return html.Span("click the peak on the plot", style={"color": "#888",
-                                                               "fontFamily": "inherit"})
+            return ("click a position on the plot or type Hz" if est.get("free")
+                    else "click the peak on the plot or type Hz")
         p = calib[i]
         src = re.sub(r"\s*\(FWHM [^)]*\)", "", p["src"])     # FWHM goes in its own column
-        return [html.Span(_fmt_pm(p["f"], p["df"])),
-                html.Div(src, style={"fontSize": "11px", "color": "#888", "fontFamily": "inherit"})]
+        df = p.get("df")
+        unc = (f"± {df:.1f} Hz · " if df is not None and np.isfinite(df) else "")
+        return unc + src
 
     def fwhm(i):
         if i >= len(calib):
@@ -261,15 +348,11 @@ def render_energy(est, name1, name2, on):
     else:
         status = status_text(est, on)
 
-    rows = [{"pair": i, "f_A": round(p["a"]["f"], 1), "f_B": round(p["b"]["f"], 1),
-             "df": _fmt_pm(p["dfreq"], p["ddf"]), "de": _fmt_pm(p["de"], p["dde"], ".2f"),
-             "src": f"A: {p['a']['src']};  B: {p['b']['src']}"}
-            for i, p in enumerate(est.get("pairs") or [], start=1)]
     # panel shown while the mode is on, or whenever there is something in it
     has = bool(calib or est.get("pairs") or est.get("k") is not None)
     panel = {"display": "block" if (on or has) else "none"}
     return (info, sugg(0), sugg(1), check(name1), check(name2), freq(0), freq(1), fwhm(0),
-            fwhm(1), status, rows, panel)
+            fwhm(1), status, panel)
 
 
 @app.callback(

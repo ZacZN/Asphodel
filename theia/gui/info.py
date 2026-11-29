@@ -59,6 +59,13 @@ INFO_TEXTS = {
         "Calibration: k = (ME₂ − ME₁) / (f₂ − f₁) from NUBASE (for two states of the same nuclide "
         "the excitation energies are used).",
         "Step 2: click peaks in pairs A, B:  ΔE = E(B) − E(A) = k·(f_B − f_A).",
+        "Pick Points → Any Position: a click uses the clicked frequency itself (no peak fit, "
+        "0 Hz uncertainty) instead of snapping to the peak, for calibration points and pairs.  "
+        "Switch back to Snap to Peaks at any time; one calibration can mix both.",
+        "Frequencies can also be typed: in the Frequency box of a calibration point, or in the "
+        "f_A / f_B cells of the pairs table (the last row, New, gives a new pair; editing a pair "
+        "recalculates its ΔE).  Typed frequencies are exact (0 Hz uncertainty).  Clearing a "
+        "Frequency box removes that calibration point.",
         "A linear keV-per-Hz calibration is only accurate for pairs close in frequency to the "
         "calibration peaks (ideally the same A/q).",
     ]),

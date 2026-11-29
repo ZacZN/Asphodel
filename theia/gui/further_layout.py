@@ -164,8 +164,21 @@ align_fit_tab = html.Div([
             html.Span(id="energy-status", style={"fontSize": "13px"}),
         ], style={"display": "flex", "alignItems": "center", "marginBottom": "8px"}),
         html.Div([
+            # how a click picks a point: fit the peak there, or take the exact
+            # clicked frequency (typed frequencies are always exact)
+            html.Div([
+                html.Span("Pick Points:", style={**LABEL_STYLE, "margin": "0 8px 0 0"}),
+                dcc.RadioItems(id="energy-pick-mode", value="snap", inline=True,
+                               options=[{"label": "Snap to Peaks", "value": "snap"},
+                                        {"label": "Any Position", "value": "free"}],
+                               inputStyle={"marginRight": "4px"},
+                               labelStyle={"marginRight": "14px", "fontSize": "13px"}),
+            ], title="Snap to Peaks: each click is fitted to the peak there.  Any Position: the "
+                     "clicked frequency itself is used (no fit, 0 Hz uncertainty).  Frequencies "
+                     "can also be typed into the Frequency and f_A / f_B cells.",
+               style={"display": "flex", "alignItems": "center", "marginBottom": "6px"}),
             # calibration peaks: name (typed or suggested), NUBASE mass excess,
-            # fitted frequency and FWHM
+            # fitted / clicked / typed frequency and FWHM
             html.Div("Calibrant Ions", style={"fontWeight": "700", "fontSize": "14px",
                                               "margin": "2px 0 6px 0"}),
             html.Table([
@@ -186,7 +199,14 @@ align_fit_tab = html.Div([
                                                "fontWeight": "600", "whiteSpace": "nowrap"}),
                         ], style={"display": "flex", "alignItems": "center"}), style=CALIB_TD),
                         html.Td(id=f"energy-name-{i}-check", style=CALIB_TD),
-                        html.Td(id=f"energy-f-{i}", style={**CALIB_TD, "fontFamily": "monospace"}),
+                        html.Td([
+                            dcc.Input(id=f"energy-f-in-{i}", type="text", debounce=True, value="",
+                                      placeholder="type Hz",
+                                      className="form-control form-control-sm",
+                                      style={"width": "150px", "fontFamily": "monospace"}),
+                            html.Div(id=f"energy-f-{i}", style={"fontSize": "11px", "color": "#888"}),
+                        ], title="Frequency in Hz: picked on the plot, or type one (used exactly, "
+                                 "0 Hz uncertainty); empty removes it", style=CALIB_TD),
                         html.Td(id=f"energy-fwhm-{i}", style={**CALIB_TD, "fontFamily": "monospace"}),
                     ]) for i in (1, 2)]),
             ], className="theia-calib-table",
@@ -205,11 +225,21 @@ align_fit_tab = html.Div([
             ], style={"margin": "6px 0"}),
             dash_table.DataTable(
                 id="energy-table", data=[],
-                columns=[{"name": "Pair", "id": "pair"}, {"name": "f_A (Hz)", "id": "f_A"},
-                         {"name": "f_B (Hz)", "id": "f_B"}, {"name": "f_B − f_A (Hz)", "id": "df"},
-                         {"name": "E(B) − E(A) (keV)", "id": "de"},
-                         {"name": "Frequencies From", "id": "src"}],
-                style_header=TABLE_HEADER, style_cell=TABLE_CELL, style_data_conditional=TABLE_ODD,
+                # f_A / f_B can be typed (exact frequencies); the last row, "New",
+                # gives a new pair
+                columns=[{"name": "Pair", "id": "pair", "editable": False},
+                         {"name": "f_A (Hz)", "id": "f_A", "editable": True},
+                         {"name": "f_B (Hz)", "id": "f_B", "editable": True},
+                         {"name": "f_B − f_A (Hz)", "id": "df", "editable": False},
+                         {"name": "E(B) − E(A) (keV)", "id": "de", "editable": False},
+                         {"name": "Frequencies From", "id": "src", "editable": False}],
+                editable=True,
+                style_header=TABLE_HEADER, style_cell=TABLE_CELL,
+                style_data_conditional=TABLE_ODD + [
+                    {"if": {"column_id": c}, "cursor": "text", "textDecoration": "underline dotted"}
+                    for c in ("f_A", "f_B")] + [
+                    {"if": {"filter_query": '{pair} = "New"'}, "fontStyle": "italic",
+                     "color": "#666"}],
                 style_cell_conditional=[{"if": {"column_id": "src"}, "textAlign": "left",
                                          "fontFamily": "inherit", "color": "#666"}],
                 style_table={"overflowX": "auto"}),

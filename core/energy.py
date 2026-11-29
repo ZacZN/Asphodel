@@ -14,6 +14,12 @@ No GUI code here.  Moved out of theia/gui/energy.py in Nov 2026.
    the excitation-energy difference (with its own, smaller uncertainty).
 2. Then pick peaks in pairs A, B:  dE = E(B) - E(A) = k (f_B - f_A).
 
+Pick modes (est["free"]): "Snap to Peaks" (default) fits the peak at each
+click as above; "Any Position" uses the clicked frequency itself, with no fit
+and 0 Hz uncertainty.  In either mode a frequency can also be typed into the
+calibration and pair cells (exact, 0 Hz uncertainty): set_calib_freq,
+set_pair_freq.
+
 A "pick" is a dict {f, df, fwhm, dfwhm, src} (Hz); the energy state is
 {calib: [pick, pick], k, dk, pending: pick | None, pairs: [...], msg, ...}.
 """
@@ -147,6 +153,39 @@ def pick_peak(ff, pp, sigma, x, fit_state, shape):
     return {"f": c, "df": dc, "fwhm": w, "dfwhm": dw, "src": "local fit"}
 
 
+# a typed frequency this close to a point's own frequency leaves the point as
+# it is (the boxes show the frequency rounded to 0.1 Hz)
+SAME_HZ = 0.051
+
+
+def free_pick(f, src="clicked position"):
+    """A point at exactly frequency f (no fit): 0 Hz uncertainty, no FWHM."""
+    f = float(f)
+    if not np.isfinite(f):
+        raise ValueError("the frequency is not a number")
+    return {"f": f, "df": 0.0, "fwhm": None, "dfwhm": None, "src": src}
+
+
+def parse_freq(text):
+    """A typed frequency in Hz ('412345678.9', '4.1234e8', '412,345,678');
+    None for an empty box.  Raises ValueError if it is not a number."""
+    t = str(text if text is not None else "").strip().replace(",", "").replace(" ", "")
+    if not t:
+        return None
+    try:
+        f = float(t)
+    except ValueError:
+        raise ValueError(f"'{text}' is not a frequency in Hz") from None
+    if not np.isfinite(f):
+        raise ValueError(f"'{text}' is not a frequency in Hz")
+    return f
+
+
+def _df(p):
+    v = p.get("df")
+    return 0.0 if v is None or not np.isfinite(v) else float(v)
+
+
 def fmt_pm(v, dv, fmt=".1f"):
     """'v ± dv' ('–' if v is missing; no ± part if dv is missing)."""
     if v is None or not np.isfinite(v):
@@ -155,7 +194,8 @@ def fmt_pm(v, dv, fmt=".1f"):
 
 
 def empty_state():
-    return {"calib": [], "k": None, "dk": None, "pending": None, "pairs": [], "msg": ""}
+    return {"calib": [], "k": None, "dk": None, "pending": None, "pairs": [], "msg": "",
+            "free": False}
 
 
 def calibrate(est, name1, name2):
@@ -177,7 +217,7 @@ def calibrate(est, name1, name2):
     if abs(dfreq) < 1e-9:
         est["msg"] = "The two calibration peaks have the same frequency."
         return est
-    s1, s2 = np.nan_to_num(p1["df"]), np.nan_to_num(p2["df"])
+    s1, s2 = _df(p1), _df(p2)
     k = dme / dfreq
     dk = float(np.sqrt((ddme / dfreq) ** 2 + (dme * np.hypot(s1, s2) / dfreq ** 2) ** 2))
     est.update(k=float(k), dk=dk, names=[a["name"], b["name"]], dme=float(dme),
@@ -202,15 +242,76 @@ def add_pick(est, pk, suggest=None):
     if est.get("pending") is None:                # first peak (A) of a pair
         est["pending"] = pk
         return est
-    a, b = est["pending"], pk
-    dfreq = b["f"] - a["f"]
-    ddf = float(np.hypot(np.nan_to_num(a["df"]), np.nan_to_num(b["df"])))
-    de = est["k"] * dfreq
-    dde = float(np.hypot(est["k"] * ddf, dfreq * est["dk"]))
-    est["pairs"] = list(est.get("pairs") or []) + [{"a": a, "b": b, "dfreq": dfreq, "ddf": ddf,
-                                                    "de": de, "dde": dde}]
+    est["pairs"] = list(est.get("pairs") or []) + [_pair(est, est["pending"], pk)]
     est["pending"] = None
     return est
+
+
+def _pair(est, a, b):
+    """Pair dict for points a, b with the current calibration k."""
+    dfreq = b["f"] - a["f"]
+    ddf = float(np.hypot(_df(a), _df(b)))
+    de = est["k"] * dfreq
+    dde = float(np.hypot(est["k"] * ddf, dfreq * est["dk"]))
+    return {"a": a, "b": b, "dfreq": dfreq, "ddf": ddf, "de": de, "dde": dde}
+
+
+def set_calib_freq(est, i, f):
+    """Calibration point i (0 or 1) typed as an exact frequency f (Hz); f None
+    removes it (C2 moves up to C1).  The calibration has to be redone."""
+    est = dict(est)
+    calib = list(est.get("calib") or [])
+    if f is None:
+        if i < len(calib):
+            del calib[i]
+    elif i < len(calib):
+        if abs(calib[i]["f"] - f) <= SAME_HZ:
+            return est                     # unchanged (the box shows f to 0.1 Hz)
+        calib[i] = free_pick(f, "typed")
+    elif i == len(calib):
+        calib.append(free_pick(f, "typed"))
+    else:
+        est["msg"] = "Give calibration point 1 first."
+        return est
+    est["calib"] = calib
+    est["k"], est["dk"] = None, None
+    return est
+
+
+def set_pair_freq(est, i, side, f):
+    """Point A or B (side "a" / "b") of pair i (0-based) typed as an exact
+    frequency f (Hz); ΔE is recalculated.  i == len(pairs) is the new pair:
+    typing A starts it (or replaces the clicked A), typing B completes it."""
+    est = dict(est)
+    if est.get("k") is None:
+        est["msg"] = "Calibrate first (step 1), then give the pairs."
+        return est
+    pairs = list(est.get("pairs") or [])
+    if i < len(pairs):
+        if f is None:
+            est["msg"] = "To remove a pair use Clear Pairs."
+            return est
+        pr = pairs[i]
+        if abs(pr[side]["f"] - f) <= SAME_HZ:
+            return est                                    # unchanged
+        a = free_pick(f, "typed") if side == "a" else pr["a"]
+        b = free_pick(f, "typed") if side == "b" else pr["b"]
+        pairs[i] = _pair(est, a, b)
+        est["pairs"] = pairs
+        return est
+    # the new pair
+    if side == "a":
+        pend = est.get("pending")
+        if f is not None and pend is not None and abs(pend["f"] - f) <= SAME_HZ:
+            return est
+        est["pending"] = None if f is None else free_pick(f, "typed")
+        return est
+    if f is None:
+        return est
+    if est.get("pending") is None:
+        est["msg"] = "Give f_A of the new pair first."
+        return est
+    return add_pick(est, free_pick(f, "typed"))
 
 
 def calibration_text(est):
@@ -230,10 +331,14 @@ def status_text(est, on=True):
         return est["msg"]
     if not on:
         return "Turn on Energy calculation to pick peaks on the plot."
+    free = bool(est.get("free"))
+    what = "positions" if free else "peaks"
     if est.get("k") is None:
-        return ("Step 1 – calibration: click two peaks, enter their names (or click a "
-                "suggestion), then press Calibrate." if len(calib) < 2 else
-                "Step 1 – enter the names of the two peaks and press Calibrate.")
+        return (f"Step 1 – calibration: click two {what} (or type their frequencies), enter "
+                "their names (or click a suggestion), then press Calibrate." if len(calib) < 2 else
+                "Step 1 – enter the names of the two calibration points and press Calibrate.")
     if est.get("pending") is None:
-        return "Step 2 – click peak A of a pair (the energy difference is E(B) − E(A))."
-    return f"Step 2 – peak A at {est['pending']['f']:.1f} Hz picked; now click peak B."
+        return (f"Step 2 – click {'position' if free else 'peak'} A of a pair, or type f_A "
+                "(the energy difference is E(B) − E(A)).")
+    return (f"Step 2 – A at {est['pending']['f']:.1f} Hz; now click "
+            f"{'position' if free else 'peak'} B or type f_B.")

@@ -1931,6 +1931,13 @@ ENERGY_CSS = """
   .en-name input { width: 150px; background: #374151; border: 1px solid #4b5563; border-radius: 4px;
                    color: #e5e7eb; padding: 3px 7px; font-size: 13px; }
   .en-name input:focus { outline: none; border-color: #f97316; }
+  input.en-f { width: 130px; background: #374151; border: 1px solid #4b5563; border-radius: 4px;
+               color: #e5e7eb; padding: 3px 7px; font-size: 13px; font-family: monospace; }
+  input.en-f:focus { outline: none; border-color: #f97316; }
+  input.en-f::placeholder { color: #6b7280; font-family: inherit; }
+  table.en-pairs tr.en-new td { font-style: italic; }
+  .en-mode { display: flex; gap: 6px; align-items: center; }
+  .en-mode .en-sub { margin-right: 4px; }
   #energyDiv button { background: #f97316; border: none; border-radius: 4px; color: #111827;
                       font-size: 12px; font-weight: 700; padding: 4px 12px; cursor: pointer;
                       white-space: nowrap; }
@@ -1981,6 +1988,13 @@ ENERGY_HELP = [
     "masses are used (electron masses and NIST binding energies included); without charges the "
     "atomic mass excesses.  For two states of the same nuclide the excitation energies are used.",
     "Step 2: click peaks in pairs A, B:  ΔE = E(B) − E(A) = k·(f_B − f_A).",
+    "Pick Points → Any Position: a click uses the clicked frequency itself (no peak fit, "
+    "0 Hz uncertainty) instead of snapping to the peak, for calibration points and pairs.  "
+    "Switch back to Snap to Peaks at any time; one calibration can mix both.",
+    "Frequencies can also be typed: in the Frequency box of a calibration point, or in the "
+    "f_A / f_B boxes of the pairs table (the last row, New, gives a new pair; editing a pair "
+    "recalculates its ΔE).  Typed frequencies are exact (0 Hz uncertainty).  Clearing a "
+    "Frequency box removes that calibration point.",
     "A linear keV-per-Hz calibration is only accurate for pairs close in frequency to the "
     "calibration peaks (ideally the same A/q).",
     "The calibration and pairs are saved for this file and shown again when it is reopened.",
@@ -1996,6 +2010,11 @@ ENERGY_HTML = """
     <div class="en-body">
       <ul id="enHelp" class="en-help" style="display:none;">__HELP__</ul>
       <div id="enStatus"></div>
+      <div class="en-mode" title="Snap to Peaks: each click is fitted to the peak there.  Any Position: the clicked frequency itself is used (no fit, 0 Hz uncertainty).  Frequencies can also be typed into the Frequency and f_A / f_B boxes.">
+        <span class="en-sub">Pick Points</span>
+        <button id="enModeSnap" onclick="enPost({action: 'mode', free: false})">Snap to Peaks</button>
+        <button id="enModeFree" class="sec" onclick="enPost({action: 'mode', free: true})">Any Position</button>
+      </div>
       <div class="en-sub">Calibrant Ions</div>
       <table class="en-tbl">
         <thead><tr><th></th><th>Name</th><th>Mass Excess (keV)</th><th>Frequency (Hz)</th><th>FWHM (Hz)</th></tr></thead>
@@ -2032,7 +2051,13 @@ ENERGY_HTML = ENERGY_HTML.replace("__ROWS__", "".join(f"""
                      onchange="enNames()" onkeydown="if(event.key==='Enter') this.blur()">
               <button onclick="enSuggToggle({i})" title="Simulated ions near this peak">Suggest ▾</button>
             </div></td>
-            <td id="enCheck{i}"></td><td id="enF{i}" class="num"></td><td id="enW{i}" class="num"></td></tr>"""
+            <td id="enCheck{i}"></td>
+            <td class="num"><input type="text" class="en-f" id="enFIn{i}" autocomplete="off"
+                     placeholder="click or type Hz"
+                     title="Frequency in Hz: picked on the plot, or type one (used exactly, 0 Hz uncertainty); empty removes it"
+                     onchange="enSetCalib({i - 1}, this.value)" onkeydown="if(event.key==='Enter') this.blur()">
+              <div id="enF{i}" class="src"></div></td>
+            <td id="enW{i}" class="num"></td></tr>"""
     for i in (1, 2)))
 
 ENERGY_JS = r"""
@@ -2091,6 +2116,11 @@ async function enPost(body) {
 
 function enNames() { enPost({action: 'names'}); }
 
+// typed frequencies (exact): calibration point i (0/1), pair i side 'a'/'b'
+// (i = number of pairs: the New row)
+function enSetCalib(i, v) { enPost({action: 'setcalib', i: i, f: v}); }
+function enSetPair(i, side, v) { enPost({action: 'setpair', i: i, side: side, f: v}); }
+
 function _enStatus(msg, err) {
   var s = document.getElementById('enStatus');
   s.textContent = msg;
@@ -2133,9 +2163,12 @@ function _enRender() {
                  fmt(c.dex, 2) + '</div>' : '');
     }
     var p = d.calib[i - 1];
+    var fin = document.getElementById('enFIn' + i);
+    if (document.activeElement !== fin) fin.value = p ? est.calib[i - 1].f.toFixed(1) : '';
     document.getElementById('enF' + i).innerHTML = p
-      ? _enEsc(p.f) + '<div class="src">' + _enEsc(p.src) + '</div>'
-      : '<span class="muted" style="font-family:inherit">click the peak on the plot</span>';
+      ? _enEsc(p.unc) + _enEsc(p.src)
+      : '<span class="muted">' + (est.free ? 'click a position on the plot' : 'click the peak on the plot') +
+        ' or type Hz</span>';
     document.getElementById('enW' + i).innerHTML = p ? _enEsc(p.fwhm) : '<span class="muted">–</span>';
     // suggestions: nearby simulated ions, nearest first; a click fills the name
     var box = document.getElementById('enSugg' + i);
@@ -2158,11 +2191,29 @@ function _enRender() {
   document.getElementById('enCalib').innerHTML = d.calib_text
     ? '<b>Calibration: </b>' + _enEsc(d.calib_text) : '';
   if (est.msg) _enStatus(est.msg, true); else _enStatus(d.status, false);
-  document.getElementById('enPairs').innerHTML = d.pairs.map(function(p) {
-    return '<tr><td>' + p.pair + '</td><td class="num">' + p.f_A.toFixed(1) + '</td><td class="num">' +
-      p.f_B.toFixed(1) + '</td><td class="num">' + _enEsc(p.df) + '</td><td class="num">' + _enEsc(p.de) +
+  document.getElementById('enModeSnap').classList.toggle('sec', !!est.free);
+  document.getElementById('enModeFree').classList.toggle('sec', !est.free);
+  // pairs: f_A / f_B are boxes (type to change); the last row (New) gives a new pair
+  var fbox = function(i, side, v) {
+    return '<input type="text" class="en-f" autocomplete="off" placeholder="type Hz" value="' +
+      (v == null ? '' : v.toFixed(1)) + '" onchange="enSetPair(' + i + ', \'' + side +
+      '\', this.value)" onkeydown="if(event.key===\'Enter\') this.blur()">';
+  };
+  var rows = d.pairs.map(function(p, i) {
+    return '<tr><td>' + p.pair + '</td><td class="num">' + fbox(i, 'a', p.f_A) + '</td><td class="num">' +
+      fbox(i, 'b', p.f_B) + '</td><td class="num">' + _enEsc(p.df) + '</td><td class="num">' + _enEsc(p.de) +
       '</td><td class="srccol">' + _enEsc(p.src) + '</td></tr>';
-  }).join('') || '<tr><td colspan="6" class="muted">No pairs yet.</td></tr>';
+  });
+  if (est.k != null) {
+    var n = d.pairs.length, pend = est.pending;
+    rows.push('<tr class="en-new"><td class="muted">New</td><td class="num">' + fbox(n, 'a', pend ? pend.f : null) +
+      '</td><td class="num">' + fbox(n, 'b', null) + '</td><td></td><td></td><td class="srccol">' +
+      (pend ? 'A: ' + _enEsc(pend.src) : 'type f_A and f_B, or click the plot') + '</td></tr>');
+  }
+  // (rebuilt only when no box in the table is being typed in)
+  var tb = document.getElementById('enPairs');
+  if (!tb.contains(document.activeElement))
+    tb.innerHTML = rows.join('') || '<tr><td colspan="6" class="muted">No pairs yet.</td></tr>';
   if (_spec1dY) _renderSpec1d(); else _enDraw();   // (overlay range leaves room for the brackets)
 }
 
@@ -2287,7 +2338,8 @@ function _enHookClicks() {
 async function enClick(f) {
   if (_enBusy) return;
   _enBusy = true;
-  _enStatus('Fitting the peak near ' + Math.round(f).toLocaleString('en-GB') + ' Hz…', false);
+  if (!(ENERGY && ENERGY.state && ENERGY.state.free))
+    _enStatus('Fitting the peak near ' + Math.round(f).toLocaleString('en-GB') + ' Hz…', false);
   // the same time window as the 1-D overlay (_fetchSpec1d)
   var n    = Math.max(1, Math.round(+document.getElementById('nAvg').value || 1));
   var dtDs = T_RAW.length > 1 ? T_RAW[1] - T_RAW[0] : 0;
@@ -2424,6 +2476,9 @@ def energy_request(body, state):
          calibrate {name1, name2}               k from the two calibration peaks
          reset / clear                          Reset Calibration / Clear Pairs
          shape {shape}                          line shape for the local fits
+         mode {free}                            Snap to Peaks (false) / Any Position (true)
+         setcalib {i, f}                        calibration point i typed (f text; '' removes it)
+         setpair {i, side, f}                   pair i (len(pairs) = new pair) point a/b typed
     Returns the state for the page (with the name checks, calibration line, status)."""
     from core import energy
     from core.peakfit import noise_sigma
@@ -2437,7 +2492,7 @@ def energy_request(body, state):
             est["k"], est["dk"] = None, None          # names changed: recalibrate (as Theia)
         names = new
     if act == "reset":
-        est, names = energy.empty_state(), ["", ""]
+        est, names = dict(energy.empty_state(), free=bool(est.get("free"))), ["", ""]
     elif act == "clear":
         est["pairs"], est["pending"] = [], None
     elif act == "shape":
@@ -2445,6 +2500,21 @@ def energy_request(body, state):
             shape = body["shape"]
     elif act == "calibrate":
         est = energy.calibrate(est, names[0], names[1])
+    elif act == "mode":
+        est["free"] = bool(body.get("free"))
+    elif act in ("setcalib", "setpair"):
+        try:
+            f = energy.parse_freq(body.get("f"))
+            i = int(body.get("i", 0))
+            if act == "setcalib":
+                est = energy.set_calib_freq(est, i, f)
+                calib = est.get("calib") or []
+                if f is not None and i < len(calib) and not calib[i].get("suggest"):
+                    calib[i] = dict(calib[i], suggest=_energy_suggest(state, f))
+            else:
+                est = energy.set_pair_freq(est, i, "b" if body.get("side") == "b" else "a", f)
+        except ValueError as exc:
+            est["msg"] = str(exc)
     elif act == "click":
         if state.get("t_full") is None:
             est["msg"] = "No file loaded."
@@ -2456,18 +2526,24 @@ def energy_request(body, state):
             if i1 <= i0:
                 est["msg"] = "No time frames in the time window."
             else:
-                pp = np.asarray(p_full[i0:i1], dtype=float).sum(axis=0)
-                order = np.argsort(ff)
-                ffs, pps = np.asarray(ff, float)[order], pp[order]
                 try:
-                    pk = energy.pick_peak(ffs, pps, noise_sigma(pps), float(body["f"]), None, shape)
+                    if est.get("free"):              # Any Position: the clicked frequency
+                        pk = energy.free_pick(float(body["f"]))
+                    else:
+                        pp = np.asarray(p_full[i0:i1], dtype=float).sum(axis=0)
+                        order = np.argsort(ff)
+                        ffs, pps = np.asarray(ff, float)[order], pp[order]
+                        pk = energy.pick_peak(ffs, pps, noise_sigma(pps), float(body["f"]), None,
+                                              shape)
                 except Exception as exc:
-                    est["msg"] = f"Could not fit the peak there: {exc}"
+                    est["msg"] = (f"Could not use that position: {exc}" if est.get("free")
+                                  else f"Could not fit the peak there: {exc}")
                     pk = None
-                if pk is not None:
+                if pk is not None and not est.get("free"):     # (fitted in this time window)
                     pk["src"] += (f", t = {float(t_full[i0]):.2f}–{float(t_full[i1 - 1]):.2f} s"
                                   f" ({i1 - i0} frame{'s' if i1 - i0 != 1 else ''})")
                     pk["t"] = [float(t_full[i0]), float(t_full[i1 - 1])]
+                if pk is not None:
                     sugg = None
                     if est.get("k") is None and len(est.get("calib") or []) < 2:
                         sugg = _energy_suggest(state, pk["f"])
@@ -2486,6 +2562,8 @@ def energy_request(body, state):
                    "src": f"A: {p['a']['src']};  B: {p['b']['src']}"}
                   for i, p in enumerate(est.get("pairs") or [], start=1)],
         "calib": [{"f": energy.fmt_pm(p["f"], p["df"]), "fwhm": energy.fmt_pm(p.get("fwhm"), p.get("dfwhm")),
+                   "unc": ("± " + format(p["df"], ".1f") + " Hz · "
+                           if p.get("df") is not None and np.isfinite(p["df"]) else ""),
                    "src": p.get("src", ""), "suggest": p.get("suggest") or []}
                   for p in est.get("calib") or []],
     })
@@ -2995,7 +3073,7 @@ def build_page(freq, time, power, title, log_scale=True, n_avg=1, file_path=None
       <button id="blBtn" onclick="modalOpen('blModal', 'bl_lam')" title="Remove a BrPLS baseline from every time frame">{_bl_btn}</button>
       <button onclick="modalOpen('searchModal', 'srchIon')" title="Find an ion's simulated lines and load a window around one">Search Ions…</button>
       <button onclick="modalOpen('decayModal', DECAY_TAB === 'b' ? 'dtabB' : 'dtabS')" title="Decay-fit settings and Run (Standard and Bateman tabs)">Decay Fit…</button>
-      <button id="enBtn" onclick="energyToggle()" title="Calibrate keV per Hz on two known peaks, then get the energy difference between any two peaks (clicked on the 1-D overlay; the panel replaces the 3-D view)">Energy Calculation</button>
+      <button id="enBtn" onclick="energyToggle()" title="Calibrate keV per Hz on two known peaks, then get the energy difference between any two peaks or positions (clicked on the 1-D overlay or typed; the panel replaces the 3-D view)">Energy Calculation</button>
       <button onclick="lbOpen()" title="Send this view (plots, window, ion) to the results log book">Save to Log Book…</button>
       <span id="stepBox" style="display:none;">
       <span id="harmGrp" style="display:none; align-items:center; gap:6px;">

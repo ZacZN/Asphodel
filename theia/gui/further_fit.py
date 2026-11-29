@@ -325,7 +325,7 @@ def toggle_modes(_f, _e, fit_on, energy_on):
     on_style = {**base, "backgroundColor": ACCENT, "color": "white", "borderColor": ACCENT}
     return (fit_on, "Peak Fitting: ON (click peaks)" if fit_on else "Peak Fitting",
             on_style if fit_on else base,
-            energy_on, "Energy Calculation: ON (click peaks)" if energy_on else "Energy Calculation",
+            energy_on, "Energy Calculation: ON (click the plot)" if energy_on else "Energy Calculation",
             on_style if energy_on else base)
 
 
@@ -516,10 +516,14 @@ app.clientside_callback(
                 var moved = Math.abs(e.clientX - d.x0) >= 2 || Math.abs(e.clientY - d.y0) >= 2;
                 if (!moved) {
                     // energy mode: a tap on a fitted peak picks that peak
+                    // (xc: the clicked position, used instead in "Any Position" mode)
                     if (window._theiaEnergyMode && (d.kind === 'move' || d.kind === 'centre')) {
                         var L0 = gd._fullLayout;
+                        var r0 = gd.getBoundingClientRect();
+                        var xc = L0.xaxis.p2d(e.clientX - r0.left - L0.xaxis._offset);
                         window.dash_clientside.set_props('energy-click', {data: {
-                            x: d.mx[d.k], xrange: [Number(L0.xaxis.range[0]), Number(L0.xaxis.range[1])],
+                            x: d.mx[d.k], xc: isFinite(xc) ? xc : d.mx[d.k],
+                            xrange: [Number(L0.xaxis.range[0]), Number(L0.xaxis.range[1])],
                             t: Date.now()}});
                     }
                     return;
