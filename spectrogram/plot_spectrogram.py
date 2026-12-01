@@ -556,6 +556,13 @@ COLORSCALE_NAMES = ["Inferno", "Magma", "Plasma", "Viridis", "Cividis", "Turbo",
                     "Electric", "Blackbody", "Greys", "Blues", "YlGnBu", "Ice", "Haline"]
 
 
+# "Solid" colour scheme (3-D plot only): one colour chosen with a colour
+# picker, heights shown by lighting and height contour lines; the 2-D heatmap
+# keeps the last real colour scheme (saved as the "heatColorscale" pref)
+SOLID_CS = "Solid"
+SOLID_DEFAULT = "#9fb4d0"
+
+
 def colorscales_dict():
     """{name: [[pos, colour], ...]} for the colour-scheme dropdown."""
     import plotly.colors as pc
@@ -1849,7 +1856,8 @@ async function lbOpen() {
   lbAddRow({label: 'Residual Panels', value: bat ? 'off' : chk('residChk')});
   lbAddRow({label: 'Equation + Coefficients', value: chk(_did('paramsChk'))});
   lbAddRow({label: 'Power Scale', value: chk('dbCheck') === 'on' ? 'dB' : 'linear'});
-  lbAddRow({label: 'Colour Scheme', value: (typeof CUR_CS === 'string') ? CUR_CS : val('colorscaleSel')});
+  lbAddRow({label: 'Colour Scheme', value: (typeof CUR_CS !== 'string') ? val('colorscaleSel')
+            : (CUR_CS === SOLID_CS ? 'solid ' + SOLID_COL + ' (3-D), heatmap ' + HEAT_CS : CUR_CS)});
   lbAddRow({label: '3-D Style', value: chk('surface3d') === 'on' ? 'surface' : 'bars'});
   lbAddRow({label: '1-D Overlay', value: chk('show1d')});
   lbAddRow({label: 'Plot Title', value: val('plotTitle') || 'none'});
@@ -2771,9 +2779,20 @@ def build_page(freq, time, power, title, log_scale=True, n_avg=1, file_path=None
     _chk_bars3d     = "" if _prefs.get("bars3d") == "0" else "checked"   # bars by default
     _chk_surface3d  = "" if _chk_bars3d else "checked"
     _cs_all  = colorscales_dict()
-    _cs_name = _prefs.get("colorscale") if _prefs.get("colorscale") in _cs_all else "Inferno"
+    _heat_cs = _prefs.get("heatColorscale") if _prefs.get("heatColorscale") in _cs_all else "Inferno"
+    if _prefs.get("colorscale") == SOLID_CS:
+        _cs_name = SOLID_CS
+    else:
+        _cs_name = _prefs.get("colorscale") if _prefs.get("colorscale") in _cs_all else _heat_cs
+        _heat_cs = _cs_name
+    _solid_col = str(_prefs.get("solidColor", SOLID_DEFAULT))
+    if not _re.fullmatch(r"#[0-9a-fA-F]{6}", _solid_col):
+        _solid_col = SOLID_DEFAULT
     _cs_options = "".join(f'<option value="{n}"{" selected" if n == _cs_name else ""}>{n}</option>'
                           for n in COLORSCALE_NAMES if n in _cs_all)
+    _cs_options += (f'<option value="{SOLID_CS}"{" selected" if _cs_name == SOLID_CS else ""}'
+                    f' title="One colour for the 3-D plot (heatmap keeps the last scheme)">'
+                    f'Solid Colour (3-D)</option>')
     _cs_json = json.dumps(_cs_all)
 
     # Saved view for this file + crop (sliders, title, camera, 1-D overlay)
@@ -2851,7 +2870,7 @@ def build_page(freq, time, power, title, log_scale=True, n_avg=1, file_path=None
 
     fig = go.Figure(data=[go.Surface(
         x=[0, 1], y=[0, 1], z=[[0, 0], [0, 0]],   # placeholder: real data built in the page
-        colorscale=_cs_all[_cs_name],
+        colorscale=_cs_all[_heat_cs],
         colorbar=dict(
             title=dict(text=z_label, side="right"),
             thickness=18,
@@ -2978,6 +2997,8 @@ def build_page(freq, time, power, title, log_scale=True, n_avg=1, file_path=None
                                   border: 1px solid #4b5563; border-radius: 4px;
                                   color: #e5e7eb; padding: 3px 6px; font-size: 13px; }}
   .opt-grp input[type=number]:focus {{ outline: none; border-color: #f97316; }}
+  .opt-grp input[type=color] {{ width: 34px; height: 24px; padding: 0 2px; cursor: pointer;
+                                background: #374151; border: 1px solid #4b5563; border-radius: 4px; }}
   .opt-grp button {{ background: #f97316; border: none; border-radius: 4px;
                      color: #111827; font-size: 12px; font-weight: 700;
                      padding: 4px 12px; cursor: pointer; }}
@@ -3131,6 +3152,10 @@ def build_page(freq, time, power, title, log_scale=True, n_avg=1, file_path=None
       <span>Colour Scheme</span>
       <select id="colorscaleSel" onchange="setColorscale(this.value)"
               title="Colour scale for the 2-D heatmap and 3-D plot">{_cs_options}</select>
+      <input type="color" id="solidColor" value="{_solid_col}"
+             style="display:{'inline-block' if _cs_name == SOLID_CS else 'none'}"
+             oninput="setSolidColor(this.value)" onchange="setSolidColor(this.value, true)"
+             title="Colour of the 3-D plot">
     </div>
     <div class="opt-grp">
       <span>Scale</span>
@@ -3216,14 +3241,80 @@ var _heatReady = true;
 // Colour scales as explicit [pos, colour] arrays (from plotly.py), so every
 // scheme works whatever plotly.js version the CDN serves
 const COLORSCALES = {_cs_json};
-var CUR_CS = {json.dumps(_cs_name)};
+var CUR_CS = {json.dumps(_cs_name)};      // dropdown choice (a scheme or "Solid")
+var HEAT_CS = {json.dumps(_heat_cs)};     // scheme of the 2-D heatmap (never "Solid")
+const SOLID_CS = {json.dumps(SOLID_CS)};
+var SOLID_COL = {json.dumps(_solid_col)};
+const N_CONTOURS = 12;                    // height contour lines on the solid 3-D plot
+
+function _isSolid() {{ return CUR_CS === SOLID_CS; }}
+
+// '#rrggbb' scaled towards black (f < 1) for the contour lines
+function _shade(hex, f) {{
+  var n = parseInt(hex.slice(1), 16);
+  var c = [(n >> 16) & 255, (n >> 8) & 255, n & 255].map(function(v) {{ return Math.round(v * f); }});
+  return 'rgb(' + c.join(',') + ')';
+}}
+
+// Height contour lines for the solid 3-D plot over the colour range [lo, hi]
+function _solidContours(lo, hi) {{
+  var show = _isSolid() && isFinite(lo) && isFinite(hi) && hi > lo;
+  var z = {{ show: show, usecolormap: false, color: _shade(SOLID_COL, 0.45), width: 1,
+            highlight: false }};
+  if (show) {{
+    var size = (hi - lo) / N_CONTOURS;
+    z.start = lo + size / 2; z.end = hi; z.size = size;
+  }}
+  return {{ z: z }};
+}}
+
+// Colour properties of the 3-D trace for the current choice: a scheme with
+// its colour bar, or one solid colour with stronger lighting (no colour bar)
+function _surfColour(lo, hi) {{
+  if (_isSolid()) return {{
+    colorscale: [[0, SOLID_COL], [1, SOLID_COL]], showscale: false,
+    lighting: {{ ambient: 0.55, diffuse: 0.9, specular: 0.2, roughness: 0.5, fresnel: 0.2 }},
+    lightposition: {{ x: -1e5, y: 1e5, z: 2e5 }},
+    contours: _solidContours(lo, hi)
+  }};
+  return {{
+    colorscale: COLORSCALES[CUR_CS], showscale: true,
+    lighting: {{ ambient: 0.8, diffuse: 0.8, specular: 0.05, roughness: 0.5, fresnel: 0.2 }},
+    lightposition: {{ x: 1e5, y: 1e5, z: 0 }},
+    contours: _solidContours(NaN, NaN)
+  }};
+}}
+
+// Restyle the 3-D trace with the current colour choice (range from the trace)
+function _restyleSurfColour() {{
+  var gd = document.getElementById('specPlot');
+  if (!gd || !gd.data || !gd.data.length) return;
+  var c = _surfColour(gd.data[0].cmin, gd.data[0].cmax);
+  Plotly.restyle('specPlot', {{
+    colorscale: [c.colorscale], showscale: [c.showscale], lighting: [c.lighting],
+    lightposition: [c.lightposition], contours: [c.contours]
+  }}, [0]);
+}}
 
 function setColorscale(name) {{
-  if (!COLORSCALES[name]) return;
+  if (name !== SOLID_CS && !COLORSCALES[name]) return;
   CUR_CS = name;
-  Plotly.restyle('heatPlot', {{ colorscale: [COLORSCALES[name]] }}, [0]);
-  Plotly.restyle('specPlot', {{ colorscale: [COLORSCALES[name]] }}, [0]);
+  document.getElementById('solidColor').style.display = (name === SOLID_CS) ? 'inline-block' : 'none';
+  if (name !== SOLID_CS) {{
+    HEAT_CS = name;
+    Plotly.restyle('heatPlot', {{ colorscale: [COLORSCALES[name]] }}, [0]);
+    savePref('heatColorscale', name);
+  }}
+  _restyleSurfColour();
   savePref('colorscale', name);
+}}
+
+// Colour picker of the solid scheme: live while dragging, saved on release
+function setSolidColor(hex, save) {{
+  if (!/^#[0-9a-fA-F]{{6}}$/.test(hex)) return;
+  SOLID_COL = hex;
+  if (_isSolid()) _restyleSurfColour();
+  if (save) savePref('solidColor', hex);
 }}
 
 function toDb(Z) {{
@@ -3284,7 +3375,7 @@ function _initHeatmap(h, rebinned, mm) {{
     x: rebinned.t,
     y: F_PLOT,
     z: _heat2dZ(rebinned.Z, useDb),
-    colorscale: COLORSCALES[CUR_CS],
+    colorscale: COLORSCALES[HEAT_CS],
     zmin: mm.min, zmax: mm.max, zauto: false,
     colorbar: {{ title: {{ text: zLabel, side: 'right' }} }},
     hovertemplate: 'Time: %{{x:.2f}} s<br>Freq: %{{y:,.0f}} Hz<br>' + zLabel + ': %{{z:.2f}}<extra></extra>'
@@ -3707,7 +3798,7 @@ function _initSurface(h, rebinned, mm) {{
     cmin: mm.min, cmax: mm.max, cauto: false
   }});
   trace.colorbar = Object.assign({{}}, SURF_STYLE.colorbar, {{title: {{text: d.zLabel, side: 'right'}}}});
-  trace.colorscale = COLORSCALES[CUR_CS];
+  Object.assign(trace, _surfColour(mm.min, mm.max));
   var layout = JSON.parse(JSON.stringify(SURF_LAYOUT));
   layout.height = h;
   layout.scene = layout.scene || {{}};
@@ -3799,7 +3890,8 @@ function _rescaleToWindow(Z, t) {{
   var useDb = document.getElementById('dbCheck').checked;
   var mm = windowMinMax(Z, t, tMin, tMax, fMin, fMax, useDb);
   // Colour range (both plots) and 3-D z-axis range: one redraw per plot
-  Plotly.update('specPlot', {{ cmin: [mm.min], cmax: [mm.max], cauto: [false] }},
+  Plotly.update('specPlot', {{ cmin: [mm.min], cmax: [mm.max], cauto: [false],
+                              contours: [_solidContours(mm.min, mm.max)] }},
                 {{ 'scene.zaxis.range': [mm.min, mm.max] }}, [0]);
   if (_heatReady) Plotly.restyle('heatPlot', {{ zmin: [mm.min], zmax: [mm.max], zauto: [false] }}, [0]);
   _regDrawShape();   // region box: re-clip to the new window, 3-D box to the new z-range
@@ -4434,6 +4526,7 @@ def serve(html, state):
                     pref_val = body.get("value", "")
                     if pref_key not in ("gamma", "hlIso", "hlGs", "bateman", "decayTab",
                                         "parentMin", "parentMax", "bars3d", "fullOpen", "colorscale", "decayRegion",
+                                        "heatColorscale", "solidColor",
                                         "logPlot", "residuals", "srchWidth",
                                         "gammaB", "hideParams", "hideParamsB"):
                         raise ValueError(f"unknown pref key: {pref_key!r}")
