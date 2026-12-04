@@ -23,6 +23,10 @@ after its tab is closed, or with Stop on the home page.
     (per nuclide state; unsure ones in brackets).
   * Search: "198Ir", "Ir198", "Ir-198", "198Ir77+", "m186Hf" – zooms to it and
     marks it.  Zoomed in far enough, the squares are labelled A + symbol.
+  * Print Region (A3 PDF): the experiment region on one A3 page (orientation
+    picked for the biggest squares), every square labelled, with the current
+    Colour By / State / overlays, legend and counts box or colour bar
+    (reference/segre_print.py).
 
 Usage
 -----
@@ -1446,6 +1450,11 @@ def serve_layout():
                                   title="Zoom to the experiment's Z/N window"),
                       html.Button("Whole Chart", id="zoom-all", className="btn", n_clicks=0)],
                      className="grp"),
+            html.Div([html.Button("Print Region (A3 PDF)", id="print-region", className="btn", n_clicks=0,
+                                  title="The experiment region on an A3 page (PDF), every square labelled, "
+                                        "with the current Colour By, State and overlays"),
+                      html.Span(id="print-msg", className="msg"),
+                      dcc.Download(id="print-dl")], className="grp"),
         ], className="bar"),
         html.Div(id="region-info", className="info"),
         html.Div([
@@ -1527,6 +1536,49 @@ def _draw(by, state, level, overlays, view, _ver, cur, sel):
     if by == "identified":
         text += " · identified ions are marked on the ground-state squares: click a square to edit"
     return fig, text
+
+
+# ---------------------------------------------------------------- A3 print of the region
+
+BY_NAMES = {"identified": "Identified Ions", "halflife": "Half-Life", "mode": "Main Decay Mode"}
+
+
+@app.callback(
+    Output("print-dl", "data"), Output("print-msg", "children"),
+    Input("print-region", "n_clicks"),
+    State("by", "value"), State("state", "value"), State("level", "value"), State("overlays", "value"),
+    prevent_initial_call=True,
+)
+def _print_region(_n, by, state, level, overlays):
+    """A3 PDF of the experiment region (reference/segre_print.py), with the same
+    Colour By / State / overlays as the page (same figure as _draw)."""
+    import segre_print                              # matplotlib: loaded only when printing
+    try:
+        exp, _s, cells, _ref = region_info()
+    except Exception as exc:
+        print(f"[segre print] no experiment region: {exc}")
+        return dash.no_update, f"⚠ No experiment region: {exc}"
+    if not cells:
+        print("[segre print] the experiment region has no nuclides")
+        return dash.no_update, "⚠ The experiment region has no nuclides"
+    st = "g" if state != "iso" or by == "identified" else (level or "m")
+    fig, info = build_figure(by, st, overlays or [])
+    ns, zs = [n for _, n in cells], [z for z, _ in cells]
+    what = "Ground States" if st == "g" else f"Isomers ({st})"
+    try:
+        pdf = segre_print.region_pdf(
+            fig, (min(ns), max(ns), min(zs), max(zs)),
+            title=f"Segrè Chart: {exp} Experiment Region",
+            subtitle=(f"Colour By: {BY_NAMES.get(by, by)} · {what} · "
+                      f"{datetime.date.today():%-d %b %Y}"),
+            info=info)
+    except Exception as exc:
+        logging.exception("A3 print failed")
+        print(f"[segre print] failed: {exc}")
+        return dash.no_update, f"⚠ Print failed: {exc}"
+    name = f"segre_{exp}_region_A3.pdf"
+    print(f"[segre print] {name}: {len(pdf) // 1024} kB")
+    return dcc.send_bytes(pdf, name), ""
 
 
 # ---------------------------------------------------------------- Identified ions
