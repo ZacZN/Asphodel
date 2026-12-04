@@ -43,6 +43,8 @@ PX = 0.75                        # pt per screen px (line widths, legend sizes)
 ACCENT = "#f57d15"
 TEXT = "#222222"
 GREY = "#666666"
+REF_R = 0.18                     # squares: outer radius of the reference ion's star
+REF_CORNER = 0.03 + 2 * REF_R    # squares: room it takes from the bottom-left corner (as a corner mark)
 FONT = 9.5                       # pt: legend / counts box text
 STRIP_MIN, STRIP_MAX = 55.0, 85.0   # mm: legend strip width limits
 
@@ -295,35 +297,115 @@ def _region_pdf(fig, extent, title, subtitle, info):
             ax.add_collection(PolyCollection(stars, facecolors="#ffd21f", edgecolors="#000000",
                                              linewidths=0.4, zorder=3))
 
-    # labels, one font size each for the whole page, sized so no label runs into a
-    # corner mark: A + symbol (top left) clear of the stable corner (top right), the
-    # charge states (bottom right) clear of the isomer corner / star (bottom left)
-    inset = C.get("inset", 0.05)
+    # labels, each as big as the room in its own square allows (Zac, 4 Dec):
+    # A + symbol at the top left, clear of a stable corner (top right) if the square
+    # has one; charge states at the bottom right, clear of an isomer corner / star
+    # (bottom left), or lifted above a "searched" corner (bottom right); the two
+    # together within the square's height
+    inset = max(C.get("inset", 0.05), 0.08)         # squares: also clear of overlay lines on the edge
     labs, lc, tpal = C.get("lab", []), C.get("lc", []), C.get("tpal", ["#000000", "#ffffff"])
     Q = C.get("q") or {"n": [], "z": [], "t": [], "c": []}
     side = 2 * H
-    gap = 0.04                                      # squares, between a label and a corner mark
-    corners = any(C.get(key) for key in ("stable", "iso", "srch", "star"))   # Identified ions only
-    # width left beside a corner mark at the text's height (the whole square without marks)
-    free = side - 2 * inset - ((k - 0.08) + gap if corners else 0.06)
-    widest = max([_w1(labs[i]) for i in idx] or [1])
-    fs = min(0.26 * s_pt, free * s_pt / widest)
-    q_idx = [i for i in range(len(Q["n"])) if inside(Q["n"][i], Q["z"][i])]
-    fq = fs
-    if q_idx:
-        qwide = max(_w1(line) for i in q_idx for line in str(Q["t"][i]).split("\n"))
-        qlines = max(len(str(Q["t"][i]).split("\n")) for i in q_idx)
-        # charge lines clear of the corner, and with the A + symbol label within the height
-        fq = min(fs, free * s_pt / qwide, (0.9 * side * s_pt - 1.2 * fs) / (1.2 * qlines))
-    print(f"[segre print] squares {s:.1f} mm, labels {fs:.1f} pt, charge states {fq:.1f} pt")
+    gap = 0.05                                      # squares, between text and a corner mark
+    LS = 1.15                                       # line pitch / font size
+    A_MAX = 0.32                                    # A + symbol label: at most this many squares high (font)
+
+    def pairs(key):
+        L = C.get(key) or []
+        return {(L[j], L[j + 1]) for j in range(0, len(L), 2)}
+    st_set, iso_set, srch_set = pairs("stable"), pairs("iso") | pairs("star"), pairs("srch")
+    # the reference ion's star (★, overlay marker): bottom-left of its square when that
+    # corner is free (the charge states then keep clear of it like of a corner mark),
+    # else in the middle (the labels then stay above / below it)
+    ref_set = {(int(round(x)), int(round(y))) for t in fig.data
+               if t.type == "scatter" and t.mode == "markers" and t.marker.symbol == "star"
+               and t.name not in ("selection", "hover")
+               for x, y in zip(t.x or [], t.y or []) if x is not None and y is not None}
+    ref_corner = ref_set - iso_set
+    ref_mid = ref_set & iso_set
+    full = side - 2 * inset                         # text width with no corner mark in the way
+    # every way of placing the two labels: the A + symbol label at the top, from the
+    # square's top down to just below a stable corner (the room beside the triangle
+    # grows as the text moves away from the corner); the charge states at the bottom
+    # right, from the bottom up to just above an isomer corner / star (bottom left) or a
+    # "searched" corner (bottom right), rewrapped 1, 2, 3 ... per line; the A + symbol
+    # size also tried smaller to leave the charges more height.  Kept: the biggest text
+    # (geometric mean of the two sizes; charges never bigger than the A + symbol label)
+    def steps(on, kk=None):
+        kk = k if kk is None else kk
+        return [inset + (kk + gap - inset) * f for f in (0, 0.25, 0.5, 0.75, 1)] if on else [inset]
+
+    def a_width(n, z, top):
+        return full - (max(0.0, k - top + gap - inset) if (n, z) in st_set else 0.0)
+
+    def q_edges(n, z, bottom):
+        kk = REF_CORNER if (n, z) in ref_corner else k
+        left = max(inset, kk - bottom + gap) if (n, z) in iso_set | ref_corner else inset
+        right = max(inset, k - bottom + gap) if (n, z) in srch_set else inset
+        return left, right
+
+    def wraps(charges):
+        out = []
+        for per in range(1, len(charges) + 1):
+            lines = [" ".join(charges[j:j + per]) for j in range(0, len(charges), per)]
+            if lines not in out:
+                out.append(lines)
+        return out
+
+    def place(n, z, lab, charges):
+        wa = max(_w1(lab), 0.1)
+        tops = steps((n, z) in st_set)
+        # height each label may reach from its edge (to the reference star, else the whole square)
+        reach = side / 2 - REF_R - gap if (n, z) in ref_mid else side
+        if not charges:
+            fa, top = max((min(A_MAX * s_pt, a_width(n, z, t) * s_pt / wa,
+                               (min(side - inset, reach) - t) * s_pt / LS), t) for t in tops)
+            return fa, top, 0, 0, inset, None
+        bottoms = steps((n, z) in iso_set or (n, z) in srch_set or (n, z) in ref_corner,
+                        REF_CORNER if (n, z) in ref_corner else k)
+        best = None
+        for top in tops:
+            fa_max = min(A_MAX * s_pt, a_width(n, z, top) * s_pt / wa, (reach - top) * s_pt / LS)
+            if fa_max <= 0:
+                continue
+            for bottom in bottoms:
+                left, right = q_edges(n, z, bottom)
+                w_q = side - left - right
+                for lines in wraps(charges):
+                    wq = max(_w1(t) for t in lines)
+                    for scale in (1.0, 0.92, 0.85, 0.78, 0.7, 0.6):
+                        fa = fa_max * scale
+                        room = min(side - top - bottom - LS * fa / s_pt - gap, reach - bottom)
+                        fq = min(fa, w_q * s_pt / wq, room * s_pt / (LS * len(lines)))
+                        if fq <= 0:
+                            continue
+                        score = (fa * fq) ** 0.5
+                        if best is None or score > best[0] + 1e-9:
+                            best = (score, fa, top, fq, bottom, right, lines)
+        if best is None:                            # no room for the charges at all
+            fa, top = max((min(A_MAX * s_pt, a_width(n, z, t) * s_pt / wa,
+                               (min(side - inset, reach) - t) * s_pt / LS), t) for t in tops)
+            return fa, top, 0, 0, inset, None
+        return best[1:]
+
+    def charge_list(t):
+        return " ".join(str(t).split("\n")).split()   # "72+ 73+\n74+" -> ["72+", "73+", "74+"]
+
+    qmap = {(Q["n"][i], Q["z"][i]): (charge_list(Q["t"][i]), Q["c"][i]) for i in range(len(Q["n"]))}
+    sizes_a, sizes_q = [], []
     for i in idx:
-        ax.text(ns[i] - H + inset, zs[i] + H - inset, labs[i],
-                ha="left", va="top", fontsize=fs, color=tpal[lc[i]], zorder=4,
-                clip_on=True)
-    for i in q_idx:
-        ax.text(Q["n"][i] + H - inset, Q["z"][i] - H + inset,
-                str(Q["t"][i]), ha="right", va="bottom", ma="right", fontsize=fq,
-                linespacing=1.15, color=Q["c"][i], zorder=4, clip_on=True)
+        n, z = ns[i], zs[i]
+        charges, qc = qmap.get((n, z), ([], None))
+        fa, top, fq, bottom, right, lines = place(n, z, labs[i], charges)
+        sizes_a.append(fa)
+        ax.text(n - H + inset, z + H - top, labs[i],
+                ha="left", va="top", fontsize=fa, color=tpal[lc[i]], zorder=4, clip_on=True)
+        if lines:
+            sizes_q.append(fq)
+            ax.text(n + H - right, z - H + bottom, "\n".join(lines), ha="right", va="bottom", ma="right",
+                    fontsize=fq, linespacing=LS, color=qc, zorder=4, clip_on=True)
+    rng = lambda v: f"{min(v):.1f}–{max(v):.1f} pt" if v else "none"   # noqa: E731
+    print(f"[segre print] squares {s:.1f} mm, labels {rng(sizes_a)}, charge states {rng(sizes_q)}")
 
     # overlay lines (casings, region outline, limit lines, magic numbers) and markers
     # (reference ion star), in the figure's order; not the selection circle / hover / legend dummies
@@ -350,7 +432,9 @@ def _region_pdf(fig, extent, title, subtitle, info):
                                              joinstyle="miter", zorder=5))
         elif t.mode == "markers" and t.marker.symbol == "star":
             for x, y in zip(xs, ys):
-                ax.add_patch(Polygon([(x + px_, y + py_) for px_, py_ in _star_pts(0.42)], closed=True,
+                if (int(round(x)), int(round(y))) in ref_corner:      # bottom-left of the square
+                    x, y = x - H + 0.03 + REF_R, y - H + 0.03 + REF_R
+                ax.add_patch(Polygon([(x + px_, y + py_) for px_, py_ in _star_pts(REF_R)], closed=True,
                                      fc=t.marker.color, ec=(t.marker.line.color or "#000000"),
                                      lw=(t.marker.line.width or 1) * PX, zorder=6))
 
