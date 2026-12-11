@@ -557,7 +557,10 @@ app.clientside_callback(
                     if (fr) { fr.style.visibility = 'hidden'; }
                     return;
                 }
-                var r = lg.getBoundingClientRect();
+                // the legend's visible box: its background rect (the group's
+                // own box also counts entries scrolled out of view)
+                var bg = lg.querySelector('rect.bg');
+                var r = (bg || lg).getBoundingClientRect();
                 var w = ov.parentElement.getBoundingClientRect();
                 // keep the legend + toggles + frame inside the plot's area: cap
                 // the legend's height (it scrolls) to the room left above the
