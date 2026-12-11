@@ -559,6 +559,18 @@ app.clientside_callback(
                 }
                 var r = lg.getBoundingClientRect();
                 var w = ov.parentElement.getBoundingClientRect();
+                // keep the legend + toggles + frame inside the plot's area: cap
+                // the legend's height (it scrolls) to the room left above the
+                // toggles, so nothing spills onto the tables under the plot
+                var ovH = ov.getBoundingClientRect().height;
+                var room = Math.floor(w.bottom - r.top - ovH - 6 - 12);
+                if (room > 60) {
+                    var cur = (gd.layout.legend || {}).maxheight;
+                    if (cur === undefined || Math.abs(cur - room) > 2) {
+                        Plotly.relayout(gd, {'legend.maxheight': room});
+                        return;                  // placed again after the redraw
+                    }
+                }
                 ov.style.left = (r.left - w.left + 10) + 'px';
                 ov.style.top = (r.bottom - w.top + 6) + 'px';
                 ov.style.visibility = 'visible';
