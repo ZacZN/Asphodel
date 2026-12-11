@@ -441,35 +441,34 @@ viewer_tab = html.Div([
                 dcc.Graph(id="viewer-graph", style={"height": "100%"}, responsive=True,
                           config={"scrollZoom": True, "displayModeBar": True,
                                   "displaylogo": False}),
-                # show/hide all lines (grey and highlighted) of each harmonic;
-                # placed in the plot just under the legend by the clientside
-                # callback v-harm-place (hidden until placed)
-                html.Div([
-                    html.Div("Harmonics", style={"fontSize": "15px", "marginBottom": "4px",
-                                                 "color": "#2a3f5f"}),
-                    dcc.Checklist(id="v-harm-toggle", options=_V_HARM_OPTS, value=_V_HARM_ON,
-                                  className="harm-toggle", inputStyle={"display": "none"}),
-                ], id="v-harm-overlay", title="Click to show or hide all simulated lines of a harmonic",
-                   style={"position": "absolute", "top": "0", "left": "0", "zIndex": "10",
-                          "visibility": "hidden"}),
-                # one box round the legend and the toggles, same outline as the
-                # plot's box (border only; clicks pass through to the legend)
+                # harmonic toggles: no longer shown (all harmonics drawn); kept
+                # hidden because the figure callback reads them
+                dcc.Checklist(id="v-harm-toggle", options=_V_HARM_OPTS, value=_V_HARM_ON,
+                              style={"display": "none"}),
+                # box round the legend, same outline as the plot's box (border
+                # only; clicks pass through to the legend)
                 html.Div(id="v-legend-frame",
                          style={"position": "absolute", "top": "0", "left": "0", "zIndex": "9",
                                 "border": BOX_BORDER, "borderRadius": "6px",
                                 "pointerEvents": "none", "visibility": "hidden"}),
-            ], style={"position": "relative", "flex": "1 1 0", "minHeight": "0"}),
-            # under the plot: decay modes of the zoomed line (left), reference
-            # peak of each harmonic (right)
-            html.Div([
+                # under the plot, between the sidebar and the legend (which runs
+                # down to the bottom of the box): decay modes of the zoomed line
+                # (left), reference peak of each harmonic (right).  Placed and
+                # sized by the clientside callback below (_v-harm-hook).
                 html.Div([
-                    html.Div("Decay Modes", style={"fontWeight": "600", "fontSize": "13px",
-                                                   "margin": "6px 0 4px 0"}),
-                    decay_box(),
-                ], style={"flex": "1 1 0", "minWidth": "0", "overflowY": "auto"}),
-                html.Div(id="v-ref-table", style={"flex": "0 0 auto", "overflowY": "auto"}),
-            ], style={"flex": "0 0 auto", "maxHeight": "30vh", "display": "flex",
-                      "gap": "24px", "alignItems": "flex-start"}),
+                    html.Div([
+                        html.Div("Decay Modes", style={"fontWeight": "600", "fontSize": "13px",
+                                                       "margin": "6px 0 4px 0"}),
+                        decay_box(),
+                    ], style={"flex": "1 1 0", "minWidth": "0", "maxHeight": "32vh",
+                              "overflowY": "auto"}),
+                    html.Div(id="v-ref-table", style={"flex": "0 0 auto", "maxHeight": "32vh",
+                                                      "overflowY": "auto"}),
+                ], id="v-under-plot",
+                   style={"position": "absolute", "left": "0", "bottom": "0", "right": "0",
+                          "display": "flex", "gap": "24px", "alignItems": "flex-start",
+                          "background": "white", "zIndex": "8"}),
+            ], style={"position": "relative", "flex": "1 1 0", "minHeight": "0"}),
             html.Div(id="_v-harm-hook", style={"display": "none"}),
         ], className="theia-box",
            style={**BOX_STYLE, "height": "100%", "display": "flex", "flexDirection": "column",
@@ -536,61 +535,70 @@ def v_harmonic_toggles(text, old_opts, old_on):
     return opts, [h for h in hs if h in on or h not in before]
 
 
-# Put the harmonic toggles inside the plot, just under the legend; moved
-# again after every redraw (legend length changes) and on window resize.
+# Layout inside the plot's area, redone after every redraw and on resize:
+#  * the legend (with a box round it) runs from the top down to the bottom of
+#    the area (legend.maxheight; it scrolls if longer);
+#  * the decay-modes and reference tables (v-under-plot) sit at the bottom,
+#    from the left edge to just left of the legend;
+#  * the plot's bottom margin makes room for them (margin.b).
 app.clientside_callback(
     """
     function(fig) {
         var tries = 0;
         function setup() {
             var gd = document.querySelector('#viewer-graph .js-plotly-plot');
-            var ov = document.getElementById('v-harm-overlay');
-            if (!gd || !ov || typeof gd.on !== 'function') {
+            var under = document.getElementById('v-under-plot');
+            if (!gd || !under || typeof gd.on !== 'function') {
                 if (tries++ < 50) { setTimeout(setup, 100); }
                 return;
             }
             var fr = document.getElementById('v-legend-frame');
             function place() {
+                if (!gd.layout) return;
+                var w = under.parentElement.getBoundingClientRect();
                 var lg = gd.querySelector('.legend');
-                if (!lg) {
-                    ov.style.visibility = 'hidden';
-                    if (fr) { fr.style.visibility = 'hidden'; }
-                    return;
-                }
                 // the legend's visible box: its background rect (the group's
                 // own box also counts entries scrolled out of view)
-                var bg = lg.querySelector('rect.bg');
-                var r = (bg || lg).getBoundingClientRect();
-                var w = ov.parentElement.getBoundingClientRect();
-                // keep the legend + toggles + frame inside the plot's area: cap
-                // the legend's height (it scrolls) to the room left above the
-                // toggles, so nothing spills onto the tables under the plot
-                var ovH = ov.getBoundingClientRect().height;
-                var room = Math.floor(w.bottom - r.top - ovH - 6 - 12);
-                if (room > 60) {
+                var bg = lg && lg.querySelector('rect.bg');
+                var r = lg ? (bg || lg).getBoundingClientRect() : null;
+                var upd = {};
+                if (r) {
+                    var room = Math.floor(w.bottom - r.top - 8);
                     var cur = (gd.layout.legend || {}).maxheight;
-                    if (cur === undefined || Math.abs(cur - room) > 2) {
-                        Plotly.relayout(gd, {'legend.maxheight': room});
-                        return;                  // placed again after the redraw
+                    if (room > 60 && (cur === undefined || Math.abs(cur - room) > 2)) {
+                        upd['legend.maxheight'] = room;
                     }
+                    under.style.right = Math.max(0, Math.ceil(w.right - r.left + 16)) + 'px';
+                } else {
+                    under.style.right = '0px';
                 }
-                ov.style.left = (r.left - w.left + 10) + 'px';
-                ov.style.top = (r.bottom - w.top + 6) + 'px';
-                ov.style.visibility = 'visible';
-                if (fr) {                        // box round legend + toggles
-                    var o = ov.getBoundingClientRect();
+                // bottom margin: the tables + room for the x-axis title
+                var mb = Math.ceil(under.getBoundingClientRect().height) + 80;
+                var m = gd.layout.margin || {};
+                if (m.b === undefined || Math.abs(m.b - mb) > 2) { upd['margin.b'] = mb; }
+                if (Object.keys(upd).length) {
+                    Plotly.relayout(gd, upd);       // placed again after the redraw
+                    return;
+                }
+                if (fr && r) {
                     var pad = 6;
                     fr.style.left = (r.left - w.left - pad) + 'px';
                     fr.style.top = (r.top - w.top - pad) + 'px';
-                    fr.style.width = (Math.max(r.right, o.right) - r.left + 2 * pad) + 'px';
-                    fr.style.height = (o.bottom - r.top + pad) + 'px';
+                    fr.style.width = (r.width + 2 * pad) + 'px';
+                    fr.style.height = (r.height + 2 * pad) + 'px';
                     fr.style.visibility = 'visible';
+                } else if (fr) {
+                    fr.style.visibility = 'hidden';
                 }
             }
             if (!gd._harmHook) {
                 gd._harmHook = true;
                 gd.on('plotly_afterplot', place);
                 window.addEventListener('resize', function() { setTimeout(place, 100); });
+                // the tables change height when their contents change
+                if (window.ResizeObserver) {
+                    new ResizeObserver(function() { setTimeout(place, 0); }).observe(under);
+                }
             }
             setTimeout(place, 0);
         }

@@ -269,7 +269,19 @@ app.clientside_callback(
         if (!gd || !gd.data || !window.Plotly) { return [null, '']; }
         try {
             var w = gd.offsetWidth || 900, h = gd.offsetHeight || 500;
-            var url = await Plotly.toImage(gd, {format: 'png', width: w, height: h, scale: 2});
+            var src = gd;
+            if (pre.graph === 'viewer-graph' && gd.layout) {
+                // the Viewer's bottom margin holds the HTML tables under the
+                // plot: leave that space (and the legend's height cap) out
+                var lay = JSON.parse(JSON.stringify(gd.layout));
+                var mb = (lay.margin && lay.margin.b) || 50;
+                lay.margin = Object.assign({}, lay.margin, {b: 50});
+                if (lay.legend) { delete lay.legend.maxheight; }
+                h = Math.max(300, h - (mb - 50));
+                lay.width = w; lay.height = h;
+                src = {data: gd.data, layout: lay};
+            }
+            var url = await Plotly.toImage(src, {format: 'png', width: w, height: h, scale: 2});
             return [url, url];
         } catch (e) { return [null, '']; }
     }
