@@ -25,6 +25,7 @@ from .logbook import logbook_button
 from .figures import empty_fig
 from .corr_profiles import corr_profile_ui, register_corr_profile
 from .folder_browser import list_npz, with_browse
+from .decay import decay_box
 
 
 # ===========================================================================
@@ -101,13 +102,16 @@ def v_build_figure(file_path, spectrum_name, ref_name, ref_frequency, ref_harmon
                    z_lims, n_lims, el1, el2, mq_width, gamma_t, harmonics,
                    correction_enabled=False, corr_a=0.0, corr_b=0.0, corr_c=0.0,
                    highlight_ions=None, shown_harmonics=None, lines_out=None,
-                   corr_by_h=None, ref_search_hz=0.0, warnings_out=None, refs_out=None):
+                   corr_by_h=None, ref_search_hz=0.0, warnings_out=None, refs_out=None,
+                   ctx_out=None):
     """Run the full computation and return (figure, error text).
 
     shown_harmonics: harmonics to draw (None = all); set by the toggle box.
     lines_out: if a list, filled with the highlighted lines inside the
     spectrum, every harmonic (also hidden ones), sorted by frequency:
-    dicts {ion, h, f, shown} (for the Zoom / ◀ / ▶ buttons)."""
+    dicts {ion, h, f, shown} (for the Zoom / ◀ / ▶ buttons).
+    ctx_out: if a dict, filled with what is needed to place other ions'
+    lines in this spectrum (decay-mode table, theia/gui/decay.py)."""
     highlight_ions = highlight_ions or []
     try:
         full_database = pd.concat([v_get_chargestate(e, z_lims, n_lims, el1, el2)
@@ -136,6 +140,14 @@ def v_build_figure(file_path, spectrum_name, ref_name, ref_frequency, ref_harmon
                                          corr_a=corr_a, corr_b=corr_b, corr_c=corr_c,
                                          ref_rev_by_h={h: f / h for h, f in refs.items()},
                                          corr_by_h=corr_by_h)
+
+        if ctx_out is not None:
+            ctx_out.update(ref_name=ref_name, ref_rev_by_h={int(h): f / h for h, f in refs.items()},
+                           gamma_t=float(gamma_t), harmonics=[int(h) for h in harmonics],
+                           correction_enabled=bool(correction_enabled),
+                           corr=[float(corr_a), float(corr_b), float(corr_c)],
+                           corr_by_h={int(h): list(v) for h, v in (corr_by_h or {}).items()},
+                           fmin=float(np.nanmin(ff)), fmax=float(np.nanmax(ff)))
 
         n_points = 20
         fig = go.Figure()
@@ -447,8 +459,17 @@ viewer_tab = html.Div([
                                 "border": BOX_BORDER, "borderRadius": "6px",
                                 "pointerEvents": "none", "visibility": "hidden"}),
             ], style={"position": "relative", "flex": "1 1 0", "minHeight": "0"}),
-            html.Div(id="v-ref-table", style={"flex": "0 0 auto", "maxHeight": "30vh",
-                                              "overflowY": "auto"}),
+            # under the plot: decay modes of the zoomed line (left), reference
+            # peak of each harmonic (right)
+            html.Div([
+                html.Div([
+                    html.Div("Decay Modes", style={"fontWeight": "600", "fontSize": "13px",
+                                                   "margin": "6px 0 4px 0"}),
+                    decay_box(),
+                ], style={"flex": "1 1 0", "minWidth": "0", "overflowY": "auto"}),
+                html.Div(id="v-ref-table", style={"flex": "0 0 auto", "overflowY": "auto"}),
+            ], style={"flex": "0 0 auto", "maxHeight": "30vh", "display": "flex",
+                      "gap": "24px", "alignItems": "flex-start"}),
             html.Div(id="_v-harm-hook", style={"display": "none"}),
         ], className="theia-box",
            style={**BOX_STYLE, "height": "100%", "display": "flex", "flexDirection": "column",
@@ -568,7 +589,8 @@ app.clientside_callback(
 
 
 @app.callback(Output("viewer-graph", "figure"), Output("v-error-box", "children"),
-              Output("v-zoom-lines", "data"), Output("v-ref-table", "children"), *_V_INPUTS,
+              Output("v-zoom-lines", "data"), Output("v-ref-table", "children"),
+              Output("v-sim-ctx", "data"), *_V_INPUTS,
               Input("v-harm-toggle", "value"))
 def v_update_figure(*values):
     shown = values[-1]
@@ -576,8 +598,8 @@ def v_update_figure(*values):
     src = f"{v['file_path']}|{v['spectrum_name']}"
     if not v["spectrum_name"]:
         return (empty_fig("No spectrum selected (no .npz files in this folder?)"), "",
-                {"src": src, "lines": []}, None)
-    lines, warns, refs = [], [], []
+                {"src": src, "lines": []}, None, None)
+    lines, warns, refs, ctx = [], [], [], {}
     try:
         corr = corrections.resolve(v.get("corr_profile"), v["corr_a"], v["corr_b"], v["corr_c"])
         fig, err = v_build_figure(
@@ -594,13 +616,14 @@ def v_update_figure(*values):
             ref_search_hz=float(v.get("ref_search_hz") or 0),
             highlight_ions=v_parse_highlight_ions(v["highlight_ions"] or ""),
             shown_harmonics=None if shown is None else [int(h) for h in shown],
-            lines_out=lines, warnings_out=warns, refs_out=refs)
+            lines_out=lines, warnings_out=warns, refs_out=refs, ctx_out=ctx)
         if warns and not err:
             err = "\n".join("⚠ " + w for w in warns)
-        return fig, err, {"src": src, "lines": lines}, v_ref_table(refs, v["ref_name"],
-                                                                    v.get("ref_search_hz"))
+        return (fig, err, {"src": src, "lines": lines},
+                v_ref_table(refs, v["ref_name"], v.get("ref_search_hz")),
+                {**ctx, "src": src} if ctx else None)
     except Exception as exc:
-        return empty_fig(), f"Parse error: {exc}", {"src": src, "lines": []}, None
+        return empty_fig(), f"Parse error: {exc}", {"src": src, "lines": []}, None, None
 
 
 def v_ref_table(rows, ref_name, window):
