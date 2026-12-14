@@ -41,6 +41,11 @@ import urllib.request
 import zipfile
 from collections import defaultdict
 
+try:
+    from . import build_icc_data as icc
+except ImportError:                       # run as a script
+    import build_icc_data as icc
+
 _HERE = os.path.dirname(os.path.abspath(__file__))
 OUT_FILE = os.path.join(_HERE, "decay_data.csv")
 NUBASE_FILE = os.path.join(_HERE, "nubase_4.mas20")
@@ -220,7 +225,8 @@ def parse_dataset(lines):
         elif rt == "G" and cur is not None:
             e, _ = _energy(_f(ln, 10, 19))
             cur["gammas"].append({"E": e, "RI": _num(_f(ln, 22, 29)), "CC": _num(_f(ln, 56, 62)),
-                                  "TI": _num(_f(ln, 65, 74))})
+                                  "TI": _num(_f(ln, 65, 74)), "M": _f(ln, 32, 41),
+                                  "MR": _f(ln, 42, 49), "Etext": _f(ln, 10, 19)})
         elif rt in "BEA" and cur is not None and ln[8] == " ":
             fd = cur["feed"] or {"IB": None, "IE": None, "TI": None, "IA": None}
             if rt == "B":
@@ -365,7 +371,9 @@ def _ex(states, flag):
     return None
 
 
-def build_rows(sources, log=print):
+def build_rows(sources, log=print, it_out=None):
+    """Rows of decay_data.csv.  it_out: if a list, filled with the transitions
+    leaving each isomer (for the BrIcc step: core/icc_subshells.csv)."""
     nub = nubase_states()
     adopted = {}                             # nucid -> levels
     decays = []                              # (kind, ds)
@@ -474,6 +482,11 @@ def build_rows(sources, log=print):
                        "dsref": ""}
                 rows.extend(_rows_for((_name(flag, nuc), "IT"), nuc, flag, states, nuc, nub, acc,
                                       src, "IT", ic=ic))
+                if it_out is not None:
+                    for g in levels[j]["gammas"]:
+                        it_out.append({"parent": _name(flag, nuc), "A": nuc[0], "sym": nuc[1],
+                                       "parent_ex_keV": ex, **g,
+                                       "source": f"ENSDF {src['dsid']} {nuc[0]}{nuc[1].upper()}"})
                 break
     log(f"{len(rows)} rows")
     return rows
@@ -672,6 +685,12 @@ def main(argv=None):
     ap.add_argument("--dir", help="folder with the ENSDF data files (ensdf.NNN)")
     ap.add_argument("--url", help="address of the ENSDF zip to download (default: the newest)")
     ap.add_argument("--out", default=OUT_FILE, help="CSV to write (default core/decay_data.csv)")
+    ap.add_argument("--bricc", default=icc.DEFAULT_BRICC,
+                    help="folder with BrIcc's briccs program and data files "
+                         "(default ~/Applications/BrIcc); its subshell conversion "
+                         "coefficients go to core/icc_subshells.csv")
+    ap.add_argument("--no-bricc", action="store_true",
+                    help="do not run BrIcc (keep core/icc_subshells.csv as it is)")
     ap.add_argument("--check", nargs="+", metavar="NUCLIDE",
                     help="print the rows of these parents (e.g. 186Hf m207Tl) and stop")
     a = ap.parse_args(argv)
@@ -684,11 +703,22 @@ def main(argv=None):
         path, url = download_latest(a.url)
         sources, origin = [path], os.path.basename(url)
     t0 = time.time()
-    rows = build_rows(sources)
+    trans = []
+    rows = build_rows(sources, it_out=trans)
     rows = merge_manual(rows, read_csv(a.out))
     rows.sort(key=_sort_key)
     write_csv(rows, a.out, note=f"built {time.strftime('%Y-%m-%d')} from {origin}")
     print(f"wrote {len(rows)} rows to {a.out} ({time.time() - t0:.0f} s)")
+    if a.no_bricc:
+        return 0
+    exe = icc.find_briccs(a.bricc)
+    if exe is None:
+        print(f"BrIcc not found in {a.bricc} (briccs + BrIccFOV22.icc/.idx): "
+              f"core/icc_subshells.csv not rebuilt.  Give its folder with --bricc DIR.")
+        return 0
+    t1 = time.time()
+    icc.build(trans, exe, origin)
+    print(f"({time.time() - t1:.0f} s)")
     return 0
 
 

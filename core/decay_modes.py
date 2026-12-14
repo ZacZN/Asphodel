@@ -28,7 +28,8 @@ from functools import lru_cache
 import numpy as np
 import pandas as pd
 
-from .nubase_reader import (AMU_KEV, ELECTRON_MASS_U, get_base_dataframe, removed_binding_ev)
+from .nubase_reader import (AMU_KEV, ELECTRON_MASS_U, get_base_dataframe, half_life,
+                            removed_binding_ev)
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 DATA_FILE = os.path.join(_HERE, "decay_data.csv")
@@ -205,6 +206,157 @@ def _decay_data():
 
 def reload_data():
     _decay_data.cache_clear()
+    _icc_data.cache_clear()
+
+
+# ===========================================================================
+# Internal conversion in an ion (BrIcc subshell coefficients x occupancy)
+# ===========================================================================
+
+ICC_FILE = os.path.join(_HERE, "icc_subshells.csv")
+# subshells in the order an ion's electrons fill them (hydrogen-like order:
+# right for the few-electron ions of the ring), with their capacities
+_FILL = [("K", 2), ("L1", 2), ("L2", 2), ("L3", 4), ("M1", 2), ("M2", 2), ("M3", 4),
+         ("M4", 4), ("M5", 6), ("N1", 2), ("N2", 2), ("N3", 4), ("N4", 4), ("N5", 6),
+         ("N6", 6), ("N7", 8), ("O1", 2), ("O2", 2), ("O3", 4), ("O4", 4), ("O5", 6),
+         ("O6", 6), ("O7", 8), ("P1", 2), ("P2", 2), ("P3", 4), ("Q1", 2)]
+_NAME = {"K": "1s", "L1": "2s", "L2": "2p½", "L3": "2p³⁄₂", "M1": "3s", "M2": "3p½",
+         "M3": "3p³⁄₂", "M4": "3d³⁄₂", "M5": "3d⁵⁄₂"}
+
+
+@lru_cache(maxsize=1)
+def _icc_data():
+    """{parent: [rows]} from icc_subshells.csv; {} if missing."""
+    out = {}
+    if not os.path.exists(ICC_FILE):
+        return out
+    with open(ICC_FILE, encoding="utf-8") as fh:
+        for r in csv.DictReader(l for l in fh if not l.startswith("#")):
+            out.setdefault(r["parent"], []).append(r)
+    return out
+
+
+def occupancy(electrons):
+    """[(subshell, electrons in it, capacity)] of an ion's ground state
+    (filled in hydrogen-like order)."""
+    out, left = [], int(electrons)
+    for sh, cap in _FILL:
+        if left <= 0:
+            break
+        n = min(cap, left)
+        out.append((sh, n, cap))
+        left -= n
+    return out
+
+
+def _ion_binding_kev(z, k):
+    """Binding (keV) of the outermost electron of the ion of Z with k
+    electrons (its ionization energy, NIST); used as the binding of the
+    subshell that electron is in."""
+    c = z - k
+    s1, _ = removed_binding_ev(z, c + 1)
+    s0, _ = removed_binding_ev(z, c)
+    v = (s1 - s0) / 1000.0
+    return v if np.isfinite(v) else None
+
+
+def _shells(text):
+    out = {}
+    for part in str(text or "").split(";"):
+        if "=" in part:
+            k, v = part.split("=", 1)
+            x = _f(v)
+            if x is not None:
+                out[k.strip()] = x
+    return out
+
+
+def ion_conversion(nuclide, z, electrons):
+    """Internal conversion of the isomeric transition(s) of `nuclide` in an
+    ion with `electrons` bound electrons.
+
+    alpha_ion of each transition = sum over the ion's occupied subshells of
+    BrIcc's neutral-atom subshell coefficient x (electrons in it / capacity),
+    leaving out subshells bound more strongly than the transition energy.
+    The gamma rates are the same as in the atom, so with gamma intensities w:
+      IT rate (ion) / IT rate (atom) = sum w (1 + alpha_ion) / sum w (1 + alpha_atom)
+      conversion share (ion)         = sum w alpha_ion / sum w (1 + alpha_ion)
+
+    Returns None when there are no transition data, else a dict:
+    ic_ion, ic_atom (shares 0..1), rate_ratio (or None if not known),
+    label, notes."""
+    rows = _icc_data().get(nuclide)
+    if not rows:
+        return None
+    notes, items = [], []
+    occ = occupancy(electrons)
+    for r in rows:
+        e_g = _f(r.get("transition_keV"))
+        sh = _shells(r.get("shells"))
+        a_atom = _f(r.get("alpha_total"))
+        if a_atom is None:
+            a_atom = _f(r.get("cc_ensdf"))
+        if a_atom is None and sh:
+            a_atom = sum(sh.values())
+        # pair conversion (above 2 m_e c^2): in BrIcc's total but not in the
+        # subshells, and needs no atomic electrons, so the ion keeps it
+        a_pair = 0.0
+        if e_g is not None and e_g > 1022.0 and sh and a_atom is not None:
+            a_pair = max(0.0, a_atom - sum(sh.values()))
+        if electrons == 0:
+            a_ion = 0.0
+        elif sh and e_g is not None:
+            a_ion, k = 0.0, 0
+            for name, n, cap in occ:
+                k += n
+                b = _ion_binding_kev(z, k)
+                if b is not None and e_g <= b:
+                    notes.append(f"{e_g:g} keV is below the {name} ({_NAME.get(name, name)}) "
+                                 f"binding of {b:.1f} keV in this ion: no {name} conversion")
+                    continue
+                a_ion += sh.get(name, 0.0) * n / cap
+        else:
+            a_ion = None
+        w = _f(r.get("gamma_ri"))
+        if w is None and _f(r.get("gamma_ti")) is not None and a_atom is not None:
+            w = _f(r.get("gamma_ti")) / (1.0 + a_atom)
+        items.append({"E": e_g, "a_atom": a_atom, "a_ion": a_ion, "a_pair": a_pair, "w": w,
+                      "note": r.get("notes") or ""})
+    if len(items) == 1 and items[0]["w"] is None:
+        items[0]["w"] = 1.0
+    used = [it for it in items if it["w"] is not None and it["w"] > 0]
+    for it in items:
+        if it not in used:
+            notes.append(f"no γ intensity for the {it['E']:g} keV transition: left out")
+    if not used:
+        return None
+    for it in used:
+        if it["note"]:
+            notes.append(f"{it['E']:g} keV: {it['note']}")
+    out = {"ic_ion": None, "ic_atom": None, "rate_ratio": None, "notes": notes,
+           "label": ""}
+    # shares: electron conversion (q+1) vs gamma + pair conversion (charge
+    # unchanged, so counted with gamma emission); rates include pairs
+    if all(it["a_atom"] is not None for it in used):
+        den = sum(it["w"] * (1 + it["a_atom"]) for it in used)
+        out["ic_atom"] = sum(it["w"] * (it["a_atom"] - it["a_pair"]) for it in used) / den
+        if all(it["a_ion"] is not None for it in used):
+            den_i = sum(it["w"] * (1 + it["a_ion"] + it["a_pair"]) for it in used)
+            out["ic_ion"] = sum(it["w"] * it["a_ion"] for it in used) / den_i
+            out["rate_ratio"] = den_i / den
+    if any(it["a_pair"] > 0 for it in used):
+        notes.append("pair conversion (e⁺e⁻, charge unchanged) counted with γ emission")
+    if electrons == 0:
+        out["label"] = "bare: no conversion"
+    else:
+        out["label"] = (f"BrIcc scaled to this ion's {electrons} electron"
+                        f"{'s' if electrons > 1 else ''} "
+                        f"({', '.join(f'{n} in {s}' for s, n, _ in occ)})")
+        if out["ic_ion"] is None:
+            notes.append("BrIcc subshell values missing for a transition: ion value unknown")
+    if electrons > 28:
+        notes.append("many electrons: subshell filling and neutral-atom coefficients are rough")
+    return out
 
 
 def data_file_status():
@@ -273,13 +425,37 @@ def decay_table(ion):
     shell = ("bare" if e == 0 else "H-like" if e == 1 else "He-like" if e == 2
              else "Li-like" if e == 3 else f"{e} electrons")
 
+    itc = _ion_it(p["nuclide"], z, e, by_mode, data.get((p["nuclide"], "IT"), []))
+    scale = None                       # this ion's mode %: neutral % -> ion %
+    if itc and itc.get("rate_ratio") is not None and "IT" in by_mode:
+        it_pct = by_mode["IT"]["value"] if by_mode["IT"]["rel"] in ("=", "~") else None
+        if it_pct is None and len([b for b in modes if b["mode"] not in _PART_OF]) == 1:
+            it_pct = 100.0
+        if it_pct is not None:
+            r_ = itc["rate_ratio"]
+            tot_ion = it_pct * r_ + (100.0 - it_pct)        # in units of the atom's rate
+            scale = {"IT": 100.0 * it_pct * r_ / tot_ion / it_pct if it_pct else 0.0,
+                     "other": 100.0 / tot_ion}
+            hl = half_life(p["nuclide"]) or {}
+            if hl.get("value_s") and hl.get("relation") in ("=", "~") and tot_ion > 0:
+                t_ion = hl["value_s"] * 100.0 / tot_ion
+                out["t_half_ion"] = _t_fmt(t_ion)
+            out["t_half_ion_note"] = itc["label"]
+    out["it_conversion"] = itc
+
     for b in modes:
         mode = b["mode"]
         if mode in _PART_OF and _PART_OF[mode] in by_mode:
             continue                           # shown inside B+ as its EC / beta+ shares
         chans = _channels_for(mode)
         mode_pct = b["value"] if b["rel"] in ("=", "~") else None
-        base = {"mode": mode, "mode_name": MODE_NAMES.get(mode, mode), "mode_pct": br_text(b)}
+        pct_text = br_text(b)
+        if scale is not None and mode_pct is not None:
+            f_ = scale["IT"] if mode == "IT" else scale["other"]
+            if abs(f_ - 1.0) > 1e-6:
+                pct_text = f"{_pct(mode_pct * f_)} in this ion ({br_text(b)} neutral)"
+            mode_pct = mode_pct * f_
+        base = {"mode": mode, "mode_name": MODE_NAMES.get(mode, mode), "mode_pct": pct_text}
         if not chans:
             out["rows"].append({**base, "channel": MODE_NAMES.get(mode, mode), "daughter": None,
                                 "daughter_nuclide": None, "daughter_state": None,
@@ -310,7 +486,7 @@ def decay_table(ion):
             for flag, feed, r in states:
                 d_nuc = nuclide_name(zd, ad, flag) if zd > 0 else None
                 note = ""
-                share, split_text = _split(mode, split, e, by_mode, r, shell)
+                share, split_text = _split(mode, split, e, by_mode, r, shell, itc)
                 if split == "bound":
                     note = ("needs an empty bound orbit: "
                             + ("K shell (bare)" if e == 0 else "K shell (one vacancy)" if e == 1
@@ -350,9 +526,14 @@ def decay_table(ion):
                     "note": "; ".join(x for x in (note, (r or {}).get("notes", "")) if x),
                     "source": "NUBASE2020" + (f" + {src_row}" if src_row else ""),
                 })
-    if any(r["mode"] in ("B-", "B+", "IT") for r in out["rows"]):
-        out["notes"].append("Shares are neutral-atom values; the effect of the charge state "
-                            "on half-lives and shares is not included yet.")
+    if itc:
+        if itc.get("label"):
+            out["notes"].append("IT conversion: " + itc["label"] +
+                                ("" if e == 0 else " (BrIccFO, neutral-atom subshell coefficients)"))
+        out["notes"] += list(dict.fromkeys(itc.get("notes") or []))
+    if any(r["mode"] in ("B-", "B+") for r in out["rows"]):
+        out["notes"].append("β and EC shares are neutral-atom values; for IT, conversion is "
+                            "scaled to this ion's electrons where BrIcc data exist.")
     return out
 
 
@@ -381,18 +562,52 @@ def _nubase_ec_split(by_mode):
     return 100 * ec_b["value"] / tot, (100 * unc / tot if unc else None)
 
 
-def _split(mode, split, e, by_mode, r, shell):
+def _ion_it(nuclide, z, e, by_mode, it_rows):
+    """Ion IT conversion info (ion_conversion), with a fallback for bare
+    ions from the neutral conversion share in decay_data.csv."""
+    if "IT" not in by_mode:
+        return None
+    itc = ion_conversion(nuclide, z, e)
+    if itc is not None:
+        return itc
+    if e == 0 and it_rows:
+        ic = _f(it_rows[0].get("ic_pct"))
+        if ic is not None:
+            return {"ic_ion": 0.0, "ic_atom": ic / 100.0, "rate_ratio": 1.0 - ic / 100.0,
+                    "label": "bare: no conversion", "notes": []}
+    return None
+
+
+def _t_fmt(sec):
+    """Half-life in a readable unit."""
+    for unit, f in (("y", 365.2422 * 86400), ("d", 86400), ("h", 3600), ("min", 60), ("s", 1),
+                    ("ms", 1e-3), ("µs", 1e-6), ("ns", 1e-9), ("ps", 1e-12)):
+        if sec >= f:
+            return f"{sec / f:.3g} {unit}"
+    return f"{sec:.3g} s"
+
+
+def _split(mode, split, e, by_mode, r, shell, itc=None):
     """(share of the mode taken by this channel, as 0..1 or None; text)."""
     if split is None:
         return 1.0, ""
     if split in ("gamma", "ic"):
-        ic = _f((r or {}).get("ic_pct"))
         if e == 0:                          # no electrons: no conversion
             return (1.0, "bare: no conversion") if split == "gamma" else (0.0, "")
-        if ic is None:
+        ic_atom = itc.get("ic_atom") if itc else None
+        if ic_atom is None:
+            ic_atom = _f((r or {}).get("ic_pct"))
+            ic_atom = ic_atom / 100.0 if ic_atom is not None else None
+        atom_txt = ""
+        if ic_atom is not None:
+            a = ic_atom if split == "ic" else 1.0 - ic_atom
+            atom_txt = f"neutral atom: {_pct(100 * a)}"
+        if itc and itc.get("ic_ion") is not None:
+            s = itc["ic_ion"] if split == "ic" else 1.0 - itc["ic_ion"]
+            return s, f"{_pct(100 * s)} of IT in this ion; {atom_txt}"
+        if ic_atom is None:
             return None, "γ / IC split unknown"
-        s = ic / 100.0 if split == "ic" else 1.0 - ic / 100.0
-        return s, f"{_pct(100 * s)} of IT (neutral atom)"
+        return None, f"ion value unknown (no BrIcc subshell data); {atom_txt}"
     if split in ("ec", "bplus"):
         # ENSDF (this daughter state's own feeding) first, NUBASE shown next to it
         ens_ec, ens_bp = _f((r or {}).get("ec_pct")), _f((r or {}).get("bplus_pct"))

@@ -278,6 +278,41 @@ def compute_sim_lines(freq, sum_all, raw):
             "ref_search_hz": float(s.get("ref_search_hz") or 0)}
 
 
+def decay_modes_request(body, state):
+    """Decay-mode table of an ion (core/decay_modes.py) for the "Decay Modes"
+    tab, with every daughter's simulated frequency at each harmonic (same
+    placing as the simulated lines, from the whole uncropped file)."""
+    from core import decay_modes
+    ion = str(body.get("ion") or "").strip()
+    h = int(body.get("h") or 0)
+    if state.get("file_sum") is None:
+        raise ValueError("no file loaded")
+    t = decay_modes.decay_table(ion)
+    s = parse_sim_settings(sim_prefs())
+    freq, sum_all = state["file_freq"], state["file_sum"]
+    ref_freq = float(freq[int(np.nanargmax(sum_all))])
+    _, ref_mq = build_ion_database(tuple(s["z_lims"]), tuple(s["n_lims"]), tuple(s["el1"]),
+                                   tuple(s["el2"]), s["ref_name"], float(s["mq_width"]))
+    order = np.argsort(freq)
+    refs, _ = physics.harmonic_references(np.asarray(freq, float)[order],
+                                          np.asarray(sum_all, float)[order], ref_freq,
+                                          s["ref_harmonic"], s["harmonics"],
+                                          float(s.get("ref_search_hz") or 0))
+    names = [ion] + [r["daughter"] for r in t["rows"] if r["daughter"]]
+    fr = decay_modes.frequencies(names, s["ref_name"], {int(k): v / int(k) for k, v in refs.items()},
+                                 s["gamma_t"], s["harmonics"], s["correction_enabled"],
+                                 (s["corr_a"], s["corr_b"], s["corr_c"]), s.get("corr_by_h"),
+                                 ref_mq=ref_mq)
+    for r in t["rows"]:
+        r["f"] = {str(k): v for k, v in fr.get(r["daughter"], {}).items()} if r["daughter"] else {}
+    t["f"] = {str(k): v for k, v in fr.get(ion, {}).items()}
+    t["h"] = h
+    t["file"] = state.get("npz_path", "")
+    t["file_min"], t["file_max"] = float(np.min(freq)), float(np.max(freq))
+    t["harmonics"] = [int(x) for x in s["harmonics"]]
+    return t
+
+
 import re as _re
 _ION_RE  = _re.compile(r"(?<![\w>])([mnpqrx]?)(\d{1,3})([A-Z][a-z]?)(\d{1,3})\+")
 _HARM_RE = _re.compile(r"(?<!\S)h(\d+)(?!\S)")
@@ -1303,6 +1338,7 @@ function _regDrawShape() {
       });
     });
     if (typeof _energyShapes === 'function') shapes = shapes.concat(_energyShapes());  // energy brackets
+    if (typeof _decayShapes === 'function') shapes = shapes.concat(_decayShapes());    // decay daughter
     Plotly.relayout('heatPlot', {shapes: shapes});
   }
   _regDraw3d();
@@ -1590,14 +1626,17 @@ function fitPlots() {
     if (wrap && wrap.id !== 'heatDiv' && wrap.id !== 'surfDiv') wrap.style.height = hh + 'px';
     return gd.layout.height !== hh ? Plotly.relayout(id, {height: hh}) : null;
   };
-  var jobs = ['heatPlot', 'specPlot'].map(function(id) { return setH(id, h); }).filter(Boolean);
+  var tabH = _rtabBarH();
+  _dmFit(h + 14);
+  var jobs = [setH('heatPlot', h), setH('specPlot', h - tabH)].filter(Boolean);
   Promise.all(jobs).then(function() {
     // trim any remaining overflow so the bar sits exactly at the bottom
     var over = document.documentElement.scrollHeight - window.innerHeight
                - (_fullOpen() ? document.getElementById('fullPlot').offsetHeight : 0);
     if (over > 0 && h - over >= 420) {
       setH('heatPlot', h - over);
-      setH('specPlot', h - over);
+      setH('specPlot', h - over - tabH);
+      _dmFit(h - over + 14);
     }
     _renderSim();     // hover-point spacing depends on the plot width
   });
@@ -2084,7 +2123,7 @@ function energyToggle(on) {
   if (on === undefined) on = !EN_ON;
   EN_ON = !!on;
   document.getElementById('energyDiv').style.display = EN_ON ? '' : 'none';
-  document.getElementById('surfDiv').style.display   = EN_ON ? 'none' : '';
+  document.getElementById('rightDiv').style.display  = EN_ON ? 'none' : '';
   document.getElementById('enBtn').classList.toggle('on', EN_ON);
   document.getElementById('heatDiv').classList.toggle('energy', EN_ON);
   if (EN_ON) {
@@ -2314,7 +2353,8 @@ function _enDraw() {
   }
   Plotly.restyle('heatPlot', {x: [xs], y: [ys], text: [ts]}, [EN_TRACE]);
   _regDrawShape();          // redraws the shapes: decay-fit boxes + the energy brackets
-  Plotly.relayout('heatPlot', {annotations: _energyAnnotations()});
+  Plotly.relayout('heatPlot', {annotations: _energyAnnotations().concat(
+    typeof _decayAnnotations === 'function' ? _decayAnnotations() : [])});
 }
 
 // clicks on the 2-D plot while the panel is open: frequency under the mouse
@@ -2356,6 +2396,262 @@ async function enClick(f) {
   try { await enPost({action: 'click', f: f, tmin: tMin - half, tmax: tMax + half}); }
   finally { _enBusy = false; }
 }
+"""
+
+
+# ---------------------------------------------------------------------------
+# Decay Modes tab (right-hand panel, next to the 3-D plot): the decay channels
+# of the ion loaded by Search Ions (core/decay_modes.py, server: /decay-modes).
+# Go loads the daughter's line at the same harmonic with the same ± width as
+# Search Ions and marks it on the 2-D plot; the tab then shows the daughter's
+# decays, with a Back button to the ion first loaded.  The way back is kept in
+# sessionStorage (the page reloads on every load).
+# ---------------------------------------------------------------------------
+DECAY_CSS = """
+  #rightDiv { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+  #rightDiv #surfDiv { flex: 1 1 auto; }
+  .rtab-bar { display: flex; gap: 2px; border-bottom: 1px solid #374151; padding: 0 6px; }
+  .rtab { background: none; border: 1px solid transparent; border-bottom: none;
+          border-radius: 6px 6px 0 0; color: #9ca3af; font-size: 12px; font-weight: 600;
+          text-transform: uppercase; letter-spacing: .06em; padding: 5px 14px;
+          margin-bottom: -1px; cursor: pointer; }
+  .rtab:hover { color: #e5e7eb; }
+  .rtab.active { color: #f97316; background: #111827; border-color: #374151;
+                 box-shadow: inset 0 2px 0 #f97316; }
+  #dmDiv { flex: 1 1 auto; min-height: 0; border: 1px solid #374151; border-top: none;
+           border-radius: 0 0 8px 8px; background: #1f2937; overflow-y: auto;
+           padding: 12px 16px 16px; display: flex; flex-direction: column; gap: 8px; }
+  #dmHead { font-size: 15px; color: #e5e7eb; }
+  #dmHead .muted, #dmDiv .muted { color: #9ca3af; font-size: 12px; }
+  #dmPath { font-size: 12px; color: #9ca3af; }
+  #dmStatus { font-size: 13px; min-height: 16px; }
+  table.dm-tbl { border-collapse: collapse; font-size: 13px; width: 100%; }
+  table.dm-tbl th { background: #f97316; color: #fff; font-weight: 600; font-size: 11px;
+                    text-transform: uppercase; letter-spacing: .04em; padding: 4px 8px;
+                    text-align: left; white-space: nowrap; }
+  table.dm-tbl td { padding: 5px 8px; border-bottom: 1px solid #374151; vertical-align: top; }
+  table.dm-tbl tbody tr:nth-child(odd) td { background: rgba(249,115,22,0.07); }
+  table.dm-tbl td.nowrap { white-space: nowrap; }
+  table.dm-tbl td.det { font-size: 12px; color: #9ca3af; }
+  table.dm-tbl td.no { color: #9ca3af; font-size: 12px; }
+  #dmDiv button { background: #f97316; border: none; border-radius: 4px; color: #111827;
+                  font-size: 12px; font-weight: 700; padding: 3px 12px; cursor: pointer;
+                  white-space: nowrap; }
+  #dmDiv button:hover { background: #fb923c; }
+  #dmDiv button.sec { background: #374151; color: #e5e7eb; border: 1px solid #4b5563; }
+  #dmDiv button.sec:hover { border-color: #f97316; }
+  #dmDiv .dm-notes { font-size: 12px; color: #9ca3af; margin: 0; padding-left: 18px; }
+"""
+
+DECAY_HTML = """
+    <div id="dmDiv" style="display:none;">
+      <div id="dmHead"></div>
+      <div id="dmBack" style="display:none;">
+        <button class="sec" id="dmBackBtn" onclick="dmBack()"></button>
+        <div id="dmPath"></div>
+      </div>
+      <div id="dmStatus"></div>
+      <div id="dmTable"></div>
+      <ul id="dmNotes" class="dm-notes"></ul>
+    </div>
+"""
+
+DECAY_JS = r"""
+// ── Decay Modes tab ─────────────────────────────────────────────────────────
+var RIGHT_TAB = '3d';
+var DM = null;              // last /decay-modes reply
+var DM_NAV = null;          // {file, root: {ion, h, f}, cur: {ion, h, f}, chain: [ion, ...]}
+var _DM_KEY = 'asphDecayNav';
+
+function _rtabBarH() {
+  var b = document.getElementById('rtabBar');
+  return b ? b.offsetHeight : 0;
+}
+function _dmFit(hh) {
+  var d = document.getElementById('dmDiv');
+  if (d) d.style.maxHeight = Math.max(200, hh - _rtabBarH()) + 'px';
+}
+function rightTab(tab, save) {
+  RIGHT_TAB = tab === 'dm' ? 'dm' : '3d';
+  document.getElementById('rtab3d').classList.toggle('active', RIGHT_TAB === '3d');
+  document.getElementById('rtabDm').classList.toggle('active', RIGHT_TAB === 'dm');
+  document.getElementById('surfDiv').style.display = RIGHT_TAB === '3d' ? '' : 'none';
+  document.getElementById('dmDiv').style.display = RIGHT_TAB === 'dm' ? '' : 'none';
+  try { sessionStorage.setItem('asphRightTab', RIGHT_TAB); } catch (e) {}
+  if (RIGHT_TAB === '3d') { try { Plotly.Plots.resize('specPlot'); } catch (e) {} }
+  else if (!DM) dmLoad();
+}
+
+function _dmEsc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"]/g, function(c) {
+    return {'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'}[c]; });
+}
+function _dmStatus(msg, kind) {
+  var s = document.getElementById('dmStatus');
+  s.innerHTML = msg || '';
+  s.style.color = kind === 'err' ? '#f87171' : kind === 'ok' ? '#4ade80' : '#fbbf24';
+}
+function _dmCur() {   // ion + harmonic loaded by Search Ions, or null
+  if (typeof CUR_ION_LABEL !== 'string' || !CUR_ION_LABEL) return null;
+  var m = /^(.*),\s*h(\d+)$/.exec(CUR_ION_LABEL.trim());
+  return m ? {ion: m[1].trim(), h: parseInt(m[2], 10)} : null;
+}
+function _dmNavLoad() {
+  try { DM_NAV = JSON.parse(sessionStorage.getItem(_DM_KEY) || 'null'); } catch (e) { DM_NAV = null; }
+}
+function _dmNavSave() {
+  try {
+    if (DM_NAV) sessionStorage.setItem(_DM_KEY, JSON.stringify(DM_NAV));
+    else sessionStorage.removeItem(_DM_KEY);
+  } catch (e) {}
+}
+// the way back is kept only while the page shows the daughter it led to
+function _dmNavValid(file) {
+  var cur = _dmCur();
+  return !!(DM_NAV && cur && DM_NAV.file === file && DM_NAV.cur &&
+            DM_NAV.cur.ion === cur.ion && +DM_NAV.cur.h === cur.h &&
+            !(DM_NAV.root.ion === cur.ion && +DM_NAV.root.h === cur.h));
+}
+
+async function dmLoad() {
+  var cur = _dmCur();
+  var head = document.getElementById('dmHead');
+  if (!cur) {
+    head.innerHTML = '<span class="muted">Load an ion with Search Ions… to see its decay modes.</span>';
+    document.getElementById('dmTable').innerHTML = '';
+    document.getElementById('dmNotes').innerHTML = '';
+    return;
+  }
+  head.innerHTML = _dmEsc(cur.ion) + ' <span class="muted">h' + cur.h + '</span>';
+  _dmStatus('Loading…');
+  try {
+    var r = await fetch('/decay-modes', {method: 'POST', headers: {'Content-Type': 'application/json'},
+                                         body: JSON.stringify({ion: cur.ion, h: cur.h})});
+    var d = await r.json();
+    if (!r.ok) { _dmStatus('✗ ' + _dmEsc(d.error || 'error'), 'err'); return; }
+    DM = d;
+    if (!_dmNavValid(d.file)) { DM_NAV = null; _dmNavSave(); }
+    _dmStatus('');
+    _dmRender();
+    _dmMark();                // the daughter marker on the 2-D plot
+  } catch (e) { _dmStatus('✗ ' + _dmEsc(e.message), 'err'); }
+}
+
+function _dmRender() {
+  var d = DM, cur = _dmCur();
+  document.getElementById('dmHead').innerHTML = _dmEsc(d.ion) + ' <span class="muted">h' + cur.h +
+    (d.t_half ? '  ·  T½ ' + _dmEsc(d.t_half) + (d.t_half_ion ? ' (atom)' : '') : '') +
+    (d.t_half_ion ? '  ·  <b title="' + _dmEsc(d.t_half_ion_note || '') + '">≈ ' +
+                    _dmEsc(d.t_half_ion) + ' (this ion)</b>' : '') +
+    '  ·  NUBASE: ' + _dmEsc(d.br || 'none') + '</span>';
+  var back = document.getElementById('dmBack');
+  if (DM_NAV) {
+    back.style.display = '';
+    document.getElementById('dmBackBtn').textContent = '◀ Back to ' + DM_NAV.root.ion + ', h' + DM_NAV.root.h;
+    document.getElementById('dmPath').textContent = 'Path: ' + DM_NAV.chain.join(' → ');
+  } else back.style.display = 'none';
+  var h = String(cur.h);
+  var html = '<table class="dm-tbl"><thead><tr><th>Decay</th><th>Daughter</th><th>Branch</th>' +
+             '<th>Details</th><th></th></tr></thead><tbody>';
+  if (!d.rows.length) html += '<tr><td colspan="5" class="no">No decay channels</td></tr>';
+  d.rows.forEach(function(r, i) {
+    var det = [r.mode_name + ': ' + r.mode_pct + ' (NUBASE)'];
+    [r.split_text, r.feed_text, r.note].forEach(function(x) { if (x) det.push(x); });
+    if (r.daughter_ex) det.push('E_x = ' + r.daughter_ex + ' keV');
+    var f = r.f ? r.f[h] : undefined;
+    if (r.daughter && f !== undefined) {
+      var inside = f >= d.file_min && f <= d.file_max;
+      det.push('f_sim (h' + h + ') = ' + f.toLocaleString('en-GB', {maximumFractionDigits: 1}) + ' Hz' +
+               (inside ? '' : ' — outside this file'));
+    }
+    var dcell = r.daughter ? _dmEsc(r.daughter) : '<span class="no">' + _dmEsc(r.reason || '–') + '</span>';
+    var go = r.daughter ? '<button onclick="dmGo(' + i + ')" title="Load ' + _dmEsc(r.daughter) +
+                          ' at h' + h + '">Go</button>' : '';
+    html += '<tr title="source: ' + _dmEsc(r.source) + '"><td class="nowrap">' + _dmEsc(r.channel) +
+            '</td><td class="nowrap">' + dcell + '</td><td class="nowrap">' + _dmEsc(r.prob_text) +
+            '</td><td class="det">' + det.map(_dmEsc).join('<br>') + '</td><td>' + go + '</td></tr>';
+  });
+  document.getElementById('dmTable').innerHTML = html + '</tbody></table>';
+  var notes = (d.notes || []).concat([d.data_status]);
+  document.getElementById('dmNotes').innerHTML = notes.map(function(n) {
+    return '<li>' + _dmEsc(n) + '</li>'; }).join('');
+}
+
+// Go: load the daughter at the parent's harmonic (or harmonic hAlt)
+function dmGo(i, hAlt) {
+  var d = DM, r = d.rows[i], cur = _dmCur();
+  if (!r || !r.daughter || !cur) return;
+  var h = hAlt || cur.h;
+  var f = r.f[String(h)];
+  if (f === undefined || f < d.file_min || f > d.file_max) {
+    var alts = d.harmonics.filter(function(k) {
+      var v = r.f[String(k)];
+      return k !== h && v !== undefined && v >= d.file_min && v <= d.file_max;
+    });
+    var msg = '✗ ' + _dmEsc(r.daughter) + ', h' + h + ' is ' +
+              (f === undefined ? 'not placed' : 'at ' + Math.round(f).toLocaleString('en-GB') + ' Hz') +
+              ', outside this file (' + Math.round(d.file_min).toLocaleString('en-GB') + ' – ' +
+              Math.round(d.file_max).toLocaleString('en-GB') + ' Hz).';
+    if (alts.length) {
+      msg += '<br><span style="color:#e5e7eb">View it at another harmonic: </span>' + alts.map(function(k) {
+        return '<button class="sec" onclick="dmGo(' + i + ', ' + k + ')">h' + k + '</button>'; }).join(' ');
+    } else msg += '<br>It is not inside this file at any harmonic of the PID settings.';
+    _dmStatus(msg, 'err');
+    return;
+  }
+  var here = {ion: cur.ion, h: cur.h, f: d.f[String(cur.h)]};
+  var nav = DM_NAV || {file: d.file, root: here, chain: [cur.ion]};
+  nav.cur = {ion: r.daughter, h: h, f: f};
+  nav.chain = nav.chain.concat([r.daughter + (h !== cur.h ? ' (h' + h + ')' : '')]);
+  DM_NAV = nav;
+  _dmNavSave();
+  try { sessionStorage.setItem('asphRightTab', 'dm'); } catch (e) {}
+  loadAroundIon(d.file, {ion: r.daughter, h: h, f: f}, _dmStatus);
+}
+
+function dmBack() {
+  if (!DM_NAV) return;
+  var root = DM_NAV.root, file = DM_NAV.file;
+  DM_NAV = null;
+  _dmNavSave();
+  loadAroundIon(file, {ion: root.ion, h: root.h, f: root.f}, _dmStatus);
+}
+
+// heatmap shape (added by _regDrawShape): the daughter we jumped to
+function _decayShapes() {
+  if (!DM_NAV || !DM || !_dmNavValid(DM.file)) return [];
+  var c = DM_NAV.cur;
+  var at = {type: 'line', xref: 'paper', yref: 'y', x0: 0, x1: 1, y0: c.f, y1: c.f, layer: 'above'};
+  return [Object.assign({}, at, {line: {color: '#111827', width: 5}}),       // dark casing
+          Object.assign({}, at, {line: {color: '#f97316', width: 2.5, dash: 'dot'}})];
+}
+// its label, in a box at the right-hand end of the line
+function _decayAnnotations() {
+  if (!DM_NAV || !DM || !_dmNavValid(DM.file)) return [];
+  var c = DM_NAV.cur;
+  return [{xref: 'paper', x: 1, xanchor: 'right', yref: 'y', y: c.f, yanchor: 'bottom', yshift: 3,
+           text: c.ion + ', h' + c.h + ' (decay daughter)', showarrow: false,
+           bgcolor: 'rgba(17,24,39,0.9)', bordercolor: '#f97316', borderwidth: 1, borderpad: 3,
+           font: {color: '#f97316', size: 13}}];
+}
+function _dmMark(tries) {
+  var gd = document.getElementById('heatPlot');
+  if (!gd || !gd.layout || (typeof _heatReady !== 'undefined' && !_heatReady)) {
+    if ((tries || 0) < 40) setTimeout(function() { _dmMark((tries || 0) + 1); }, 250);
+    return;
+  }
+  _regDrawShape();
+  var en = typeof _energyAnnotations === 'function' ? _energyAnnotations() : [];
+  try { Plotly.relayout('heatPlot', {annotations: en.concat(_decayAnnotations())}); } catch (e) {}
+}
+
+window.addEventListener('load', function() {
+  _dmNavLoad();
+  var tab = '3d';
+  try { tab = sessionStorage.getItem('asphRightTab') || '3d'; } catch (e) {}
+  rightTab(tab);
+  if (tab !== 'dm' && _dmCur()) dmLoad();     // for the marker and the way back
+});
 """
 
 
@@ -3030,6 +3326,7 @@ def build_page(freq, time, power, title, log_scale=True, n_avg=1, file_path=None
 {SIM_CSS}
 {LOGBOOK_CSS}
 {ENERGY_CSS}
+{DECAY_CSS}
 </style>
 </head>
 <body>
@@ -3210,7 +3507,14 @@ def build_page(freq, time, power, title, log_scale=True, n_avg=1, file_path=None
 <div id="regBanner" class="reg-banner">Drag a box on the 2-D plot to set the decay-fit region · Esc to cancel</div>
 <div id="plots">
   <div id="heatDiv"><div id="heatPlot"></div></div>
-  <div id="surfDiv">{plot_div}</div>
+  <div id="rightDiv">
+    <div class="rtab-bar" id="rtabBar" role="tablist">
+      <button class="rtab active" id="rtab3d" role="tab" onclick="rightTab('3d')">3-D Plot</button>
+      <button class="rtab" id="rtabDm" role="tab" onclick="rightTab('dm')">Decay Modes</button>
+    </div>
+    <div id="surfDiv">{plot_div}</div>
+{DECAY_HTML}
+  </div>
 {ENERGY_HTML}
 </div>
 <div id="fullDiv" style="margin-top:8px;">
@@ -3224,6 +3528,7 @@ def build_page(freq, time, power, title, log_scale=True, n_avg=1, file_path=None
 {SIM_JS}
 {LOGBOOK_JS}
 {ENERGY_JS}
+{DECAY_JS}
 const Z_RAW = {z_raw_json};
 const SURF_LAYOUT = {surf_layout_json};
 const SURF_STYLE  = {surf_style_json};
@@ -4456,6 +4761,12 @@ def serve(html, state):
                 except ImportError as exc:
                     self._send(400, {"error": f"{exc} (needs pandas, and core/nubase_reader.py + "
                                               f"core/nubase_4.mas20)"})
+                except Exception as exc:
+                    self._send(400, {"error": str(exc)})
+
+            elif self.path == "/decay-modes":
+                try:
+                    self._send(200, decay_modes_request(self._body(), STATE))
                 except Exception as exc:
                     self._send(400, {"error": str(exc)})
 
