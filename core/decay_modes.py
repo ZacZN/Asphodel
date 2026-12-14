@@ -466,6 +466,10 @@ def decay_table(ion):
                     out["t_half_ion_note"] += (f". Uncertainty (68 %, Monte Carlo, {MC_SAMPLES} "
                                                f"samples) from: {parts or 'none'}")
     out["it_conversion"] = {k: v for k, v in (itc or {}).items() if k != "items"} or None
+    if not out.get("t_half_ion_unc"):
+        out["t_half_ion_reason"] = _no_ion_reason(p["nuclide"], out["br"], by_mode, itc)
+        if "IT" in by_mode:
+            out["notes"].append("No half-life for this ion: " + out["t_half_ion_reason"])
 
     for b in modes:
         mode = b["mode"]
@@ -762,6 +766,44 @@ def _t_fmt_unc(v, lo, hi):
     if abs(up - dn) <= 0.1 * big:
         return f"{x:.{dec}f} ± {big:.{dec}f} {unit}"
     return f"{x:.{dec}f} +{up:.{dec}f} −{dn:.{dec}f} {unit}"
+
+
+def _no_ion_reason(nuclide, br, by_mode, itc):
+    """Plain-language reason why the ion's half-life cannot be worked out."""
+    if "IT" not in by_mode:
+        return (f"NUBASE2020 gives {nuclide} no IT branch ({br or 'no decay modes'}); so far "
+                f"only internal conversion is scaled to the ion's charge state")
+    hl = half_life(nuclide)
+    if hl is None:
+        return f"{nuclide} is not in NUBASE2020"
+    if hl["status"] != "value":
+        return f"the NUBASE2020 half-life of {nuclide} is {hl['status']} ('{hl['text']}')"
+    if itc is None:
+        rows = _icc_data().get(nuclide)
+        if not rows:
+            return (f"ENSDF's adopted levels list no γ transitions leaving the {nuclide} isomer, "
+                    f"so there are no conversion coefficients to scale")
+        return ("none of the transitions leaving the isomer has a γ intensity in ENSDF, so they "
+                "can't be weighted")
+    if itc.get("rate_ratio") is None:
+        bad = [f"{it['E']:g} keV ({it['note'] or 'no BrIcc subshell coefficients'})"
+               for it in itc.get("items") or [] if it.get("a_ion") is None]
+        return ("BrIcc could not be used for " + "; ".join(bad) if bad else
+                "the conversion coefficients of the isomeric transition are not known")
+    b = by_mode["IT"]
+    t0, r = hl["value_s"], itc["rate_ratio"]
+    if b["value"] is None or b["rel"] not in ("=", "~"):
+        what = ("unknown" if b["value"] is None else
+                f"only a limit ({b['rel']} {b['value']:g} %)")
+        txt = (f"NUBASE2020 gives the IT branch of {nuclide} as {what} ('{br}'), so how much the "
+               f"change in conversion shortens or lengthens the half-life is not known")
+        if t0 and r > 0:
+            txt += (f"; if every decay were IT, this ion's half-life would be "
+                    f"{_t_fmt(t0 / r)} (atom {_t_fmt(t0)})")
+        return txt
+    if hl["relation"] not in ("=", "~"):
+        return f"the NUBASE2020 half-life of {nuclide} is only a limit ('{hl['text']}')"
+    return "the ion's half-life could not be worked out"
 
 
 def _ion_it(nuclide, z, e, by_mode, it_rows):

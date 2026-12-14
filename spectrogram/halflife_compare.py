@@ -92,9 +92,7 @@ def ion_known(ion):
         return {"value_s": None, "note": f"ion value not available: {exc}"}
     u = t.get("t_half_ion_unc")
     if not u:
-        why = ("no IT branch (so far only internal conversion is scaled to the ion)"
-               if not any(r["mode"] == "IT" for r in t["rows"])
-               else "no conversion data, or no NUBASE half-life with an uncertainty")
+        why = t.get("t_half_ion_reason") or "the ion's half-life could not be worked out"
         return {"value_s": None, "q": t["q"], "note": f"No ion value: {why}"}
     parts = ", ".join(f"{k} {100 * f:.0f} %" for k, f in u["parts"])
     return {"value_s": u["value"], "lo_s": u["lo"], "hi_s": u["hi"], "q": t["q"],
