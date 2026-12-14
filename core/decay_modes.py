@@ -321,7 +321,16 @@ def ion_conversion(nuclide, z, electrons):
         w = _f(r.get("gamma_ri"))
         if w is None and _f(r.get("gamma_ti")) is not None and a_atom is not None:
             w = _f(r.get("gamma_ti")) / (1.0 + a_atom)
+        fracs = []                     # (subshell, electrons / capacity) used in the ion
+        if electrons and sh and e_g is not None:
+            k = 0
+            for name, n, cap in occ:
+                k += n
+                b = _ion_binding_kev(z, k)
+                if b is None or e_g > b:
+                    fracs.append((name, n / cap))
         items.append({"E": e_g, "a_atom": a_atom, "a_ion": a_ion, "a_pair": a_pair, "w": w,
+                      "row": r, "sh": sh, "fracs": fracs,
                       "note": r.get("notes") or ""})
     if len(items) == 1 and items[0]["w"] is None:
         items[0]["w"] = 1.0
@@ -335,7 +344,8 @@ def ion_conversion(nuclide, z, electrons):
         if it["note"]:
             notes.append(f"{it['E']:g} keV: {it['note']}")
     out = {"ic_ion": None, "ic_atom": None, "pair_ion": 0.0, "pair_atom": 0.0,
-           "rate_ratio": None, "notes": notes, "label": ""}
+           "rate_ratio": None, "notes": notes, "label": "", "items": used,
+           "electrons": electrons}
     # shares of the IT decays: gamma, electron conversion (q+1) and pair
     # conversion (e+e-, charge unchanged); the rates include all three
     out["pair_atom"] = out["pair_ion"] = 0.0
@@ -443,7 +453,19 @@ def decay_table(ion):
                 t_ion = hl["value_s"] * 100.0 / tot_ion
                 out["t_half_ion"] = _t_fmt(t_ion)
             out["t_half_ion_note"] = itc["label"]
-    out["it_conversion"] = itc
+            if itc.get("items"):
+                try:
+                    unc = ion_halflife(p["nuclide"], itc, by_mode)
+                except Exception as exc:        # never lose the table over this
+                    unc = None
+                    out["notes"].append(f"ion half-life uncertainty not calculated: {exc}")
+                if unc:
+                    out["t_half_ion"] = unc["text"]
+                    out["t_half_ion_unc"] = unc
+                    parts = ", ".join(f"{k} {100 * f:.0f} %" for k, f in unc["parts"])
+                    out["t_half_ion_note"] += (f". Uncertainty (68 %, Monte Carlo, {MC_SAMPLES} "
+                                               f"samples) from: {parts or 'none'}")
+    out["it_conversion"] = {k: v for k, v in (itc or {}).items() if k != "items"} or None
 
     for b in modes:
         mode = b["mode"]
@@ -530,6 +552,14 @@ def decay_table(ion):
                     "note": "; ".join(x for x in (note, (r or {}).get("notes", "")) if x),
                     "source": "NUBASE2020" + (f" + {src_row}" if src_row else ""),
                 })
+    if out.get("t_half_ion_unc"):
+        u = out["t_half_ion_unc"]
+        parts = ", ".join(f"{k} {100 * f:.0f} %" for k, f in u["parts"])
+        out["notes"].append(f"Ion half-life {u['text']} (68 % interval, Monte Carlo): "
+                            f"uncertainty from {parts or 'none'}; includes "
+                            f"{ION_ICC_MODEL_UNC:.0%} for scaling neutral-atom coefficients "
+                            f"to the ion.")
+        out["notes"] += u["notes"]
     if itc:
         if itc.get("label"):
             out["notes"].append("IT conversion: " + itc["label"] +
@@ -564,6 +594,174 @@ def _nubase_ec_split(by_mode):
     m = re.search(r"[=~]\s*([0-9.]+)", ec_b["text"])
     unc = _unc(m.group(1), ec_b["unc"]) if m else None
     return 100 * ec_b["value"] / tot, (100 * unc / tot if unc else None)
+
+
+# ---------------------------------------------------------------------------
+# Uncertainty of the ion's half-life (Monte Carlo)
+# ---------------------------------------------------------------------------
+
+# Relative uncertainty given to the ion's conversion coefficient for the
+# occupancy-scaling approximation itself (neutral-atom BrIcc coefficients
+# scaled by the ion's electrons; the electrons' wavefunctions in a highly
+# charged ion differ from the atom's).  "A few %" in the literature: 5 %
+# chosen on 14 Dec 2026 as a conservative value.
+ION_ICC_MODEL_UNC = 0.05
+MC_SAMPLES = 10000
+_MC_SOURCES = ("NUBASE T½", "IT branch", "BrIcc coefficients", "γ intensities",
+               f"ion scaling ({ION_ICC_MODEL_UNC:.0%})")
+
+
+def _unc(row, key):
+    """Absolute uncertainty column -> float, (plus, minus) or None."""
+    t = str((row or {}).get(key) or "").strip()
+    if not t:
+        return None
+    m = re.fullmatch(r"\+([0-9.eE+-]+?)-([0-9.eE+-]+)", t)
+    if m:
+        a, b = _f(m.group(1)), _f(m.group(2))
+        return (a, b) if a is not None and b is not None else None
+    return _f(t)
+
+
+def _draw(rng, value, unc, n, low=0.0, high=None):
+    """n samples of a value with a (possibly asymmetric) 1-sigma uncertainty,
+    kept within [low, high]."""
+    if value is None:
+        return None
+    if unc is None or unc == 0:
+        return np.full(n, float(value))
+    z = rng.standard_normal(n)
+    if isinstance(unc, tuple):
+        x = value + np.where(z >= 0, unc[0], unc[1]) * z
+    else:
+        x = value + unc * z
+    if low is not None:
+        x = np.maximum(x, low)
+    if high is not None:
+        x = np.minimum(x, high)
+    return x
+
+
+def _shell_uncs(text):
+    out = {}
+    for part in str(text or "").split(";"):
+        if "=" in part:
+            k, v = part.split("=", 1)
+            out[k.strip()] = _unc({"x": v}, "x")
+    return out
+
+
+def _it_samples(itc, rng, n, on):
+    """Samples of the IT rate ratio ion/atom; `on` = set of sources varied."""
+    items, e = itc["items"], itc["electrons"]
+    model = (1.0 + ION_ICC_MODEL_UNC * rng.standard_normal(n)
+             if _MC_SOURCES[4] in on else np.ones(n))
+    model = np.maximum(model, 0.0)
+    num = np.zeros(n)
+    den = np.zeros(n)
+    for it in items:
+        r, sh = it["row"], it["sh"]
+        vary_b = _MC_SOURCES[2] in on
+        if sh:
+            su = _shell_uncs(r.get("shells_unc"))
+            draw = {k: (_draw(rng, v, su.get(k), n) if vary_b else np.full(n, v))
+                    for k, v in sh.items()}
+            delta = sum(draw[k] - sh[k] for k in sh)
+            a_atom = it["a_atom"] + delta
+            a_ion = (sum(draw.get(name, 0.0) * f for name, f in it["fracs"]) * model
+                     if e else np.zeros(n))
+        else:                              # bare ion with only the total known
+            unc = _unc(r, "alpha_total_unc") if r.get("alpha_total") else _unc(r, "cc_ensdf_unc")
+            a_atom = _draw(rng, it["a_atom"], unc if vary_b else None, n)
+            a_ion = np.zeros(n)
+        w = it["w"]
+        wu = _unc(r, "gamma_ri_unc") if _MC_SOURCES[3] in on else None
+        if len(items) > 1 and r.get("gamma_ri"):
+            w = _draw(rng, w, wu, n)
+        else:
+            w = np.full(n, float(w))
+        num += w * (1.0 + a_ion + it["a_pair"])
+        den += w * (1.0 + a_atom)
+    return num / den
+
+
+def ion_halflife(nuclide, itc, by_mode, seed=20261214):
+    """The ion's half-life with its uncertainty (Monte Carlo, MC_SAMPLES).
+
+    T(ion) = T(atom) * 100 / (IT% * r + 100 - IT%),  r = IT rate ion / atom.
+    Varied: NUBASE half-life and IT %, BrIcc subshell coefficients (each one
+    independently; their uncertainties include the transition-energy and
+    mixing-ratio ones), gamma intensities (several transitions), and the
+    ion-scaling approximation (ION_ICC_MODEL_UNC).
+
+    Returns None if it cannot be worked out, else a dict: value (s, from the
+    central inputs), lo, hi (16th / 84th percentiles, s), text, parts
+    [(source, share of the variance)], notes."""
+    if not itc or itc.get("rate_ratio") is None or "IT" not in by_mode:
+        return None
+    b = by_mode["IT"]
+    it_pct = b["value"] if b["rel"] in ("=", "~") else None
+    others = [m for m in by_mode if m not in _PART_OF and m != "IT"]
+    if it_pct is None and not others:
+        it_pct = 100.0
+    if it_pct is None:
+        return None
+    m = re.search(r"[=~]\s*([0-9.]+)", b["text"])
+    from .build_icc_data import abs_unc
+    it_unc = abs_unc(m.group(1), b["unc"]) if (m and b["unc"]) else None
+    hl = half_life(nuclide) or {}
+    t0 = hl.get("value_s")
+    if not t0:
+        return None
+    notes = []
+    exact = hl.get("relation") == "="
+    if not exact:
+        notes.append(f"NUBASE half-life is {'approximate' if hl.get('relation') == '~' else 'a limit'}"
+                     f" ({hl.get('text')}): its uncertainty is not included")
+    if hl.get("systematics"):
+        notes.append("NUBASE half-life is an estimate from systematics (#)")
+    r0 = itc["rate_ratio"]
+    value = t0 * 100.0 / (it_pct * r0 + 100.0 - it_pct)
+
+    def run(on, rng):
+        n = MC_SAMPLES
+        t = _draw(rng, t0, hl.get("err_s") if (exact and _MC_SOURCES[0] in on) else None, n)
+        p = _draw(rng, it_pct, it_unc if _MC_SOURCES[1] in on else None, n, 0.0, 100.0)
+        r = _it_samples(itc, rng, n, on)
+        return t * 100.0 / (p * r + 100.0 - p)
+
+    rng = np.random.default_rng(seed)
+    allx = run(set(_MC_SOURCES), rng)
+    lo, hi = np.percentile(allx, [15.865, 84.135])
+    parts = []
+    var = {}
+    for src in _MC_SOURCES:
+        x = run({src}, np.random.default_rng(seed))
+        var[src] = float(np.var(x))
+    tot = sum(var.values())
+    if tot > 0:
+        parts = sorted(((k, v / tot) for k, v in var.items() if v / tot >= 0.005),
+                       key=lambda kv: -kv[1])
+    return {"value": value, "lo": float(lo), "hi": float(hi), "parts": parts,
+            "text": _t_fmt_unc(value, float(lo), float(hi)), "notes": notes}
+
+
+def _t_fmt_unc(v, lo, hi):
+    """'1.44 ± 0.04 s' or '1.44 +0.05 −0.04 s' in a readable unit."""
+    for unit, f in (("y", 365.2422 * 86400), ("d", 86400), ("h", 3600), ("min", 60), ("s", 1),
+                    ("ms", 1e-3), ("µs", 1e-6), ("ns", 1e-9), ("ps", 1e-12)):
+        if v >= f or unit == "ps":
+            break
+    up, dn = max(hi - v, 0.0) / f, max(v - lo, 0.0) / f
+    x = v / f
+    big = max(up, dn)
+    if big <= 0:
+        return f"{x:.3g} {unit}"
+    # two significant digits on the uncertainty, value to the same decimal
+    dec = max(0, 1 - int(np.floor(np.log10(big))))
+    if abs(up - dn) <= 0.1 * big:
+        return f"{x:.{dec}f} ± {big:.{dec}f} {unit}"
+    return f"{x:.{dec}f} +{up:.{dec}f} −{dn:.{dec}f} {unit}"
 
 
 def _ion_it(nuclide, z, e, by_mode, it_rows):

@@ -226,7 +226,11 @@ def parse_dataset(lines):
             e, _ = _energy(_f(ln, 10, 19))
             cur["gammas"].append({"E": e, "RI": _num(_f(ln, 22, 29)), "CC": _num(_f(ln, 56, 62)),
                                   "TI": _num(_f(ln, 65, 74)), "M": _f(ln, 32, 41),
-                                  "MR": _f(ln, 42, 49), "Etext": _f(ln, 10, 19)})
+                                  "MR": _f(ln, 42, 49), "Etext": _f(ln, 10, 19),
+                                  # uncertainties, ENSDF style (last digits of the value)
+                                  "DE": _f(ln, 20, 21), "RItext": _f(ln, 22, 29),
+                                  "DRI": _f(ln, 30, 31), "DMR": _f(ln, 50, 55),
+                                  "CCtext": _f(ln, 56, 62), "DCC": _f(ln, 63, 64)})
         elif rt in "BEA" and cur is not None and ln[8] == " ":
             fd = cur["feed"] or {"IB": None, "IE": None, "TI": None, "IA": None}
             if rt == "B":

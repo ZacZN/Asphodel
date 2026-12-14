@@ -28,8 +28,10 @@ OUT_FILE = os.path.join(_HERE, "icc_subshells.csv")
 NUBASE_FILE = os.path.join(_HERE, "nubase_4.mas20")
 DEFAULT_BRICC = os.path.join(os.path.expanduser("~"), "Applications", "BrIcc")
 
-COLUMNS = ["parent", "parent_ex_keV", "transition_keV", "multipolarity", "mixing_ratio",
-           "gamma_ri", "gamma_ti", "cc_ensdf", "alpha_total", "shells", "source", "notes"]
+COLUMNS = ["parent", "parent_ex_keV", "transition_keV", "transition_unc", "multipolarity",
+           "mixing_ratio", "mixing_unc", "gamma_ri", "gamma_ri_unc", "gamma_ti", "cc_ensdf",
+           "cc_ensdf_unc", "alpha_total", "alpha_total_unc", "shells", "shells_unc",
+           "source", "notes"]
 # subshells in BrIcc's names; core/decay_modes.py fills them in this order
 SUBSHELLS = ["K", "L1", "L2", "L3", "M1", "M2", "M3", "M4", "M5",
              "N1", "N2", "N3", "N4", "N5", "N6", "N7",
@@ -47,12 +49,45 @@ HEADER = """\
 #   alpha_total         BrIcc total conversion coefficient
 #   shells              BrIcc coefficient per subshell, "K=0.0942;L1=0.01834;..."
 #                       (empty: BrIcc could not be used, see notes)
+#   *_unc               absolute 1-sigma uncertainties (ENSDF / BrIcc; BrIcc's include
+#                       the transition-energy and mixing-ratio uncertainties);
+#                       asymmetric ones as "+a-b"; shells_unc like shells
 """
 
 
 def _num(s):
     m = re.search(r"[-+]?\d*\.?\d+(?:[Ee][-+]?\d+)?", str(s or ""))
     return float(m.group(0)) if m else None
+
+
+def abs_unc(value_text, unc_text):
+    """ENSDF / NDS-style uncertainty (in units of the value's last digits) to
+    an absolute one: ('0.0942', '13') -> 0.0013; ('1.264E-6', '18') ->
+    1.8e-8; ('9.E-5', '2') -> 2e-5.  Asymmetric '+5-3' -> (0.5, 0.3) as
+    (plus, minus); symmetric -> a float; None if not a number (LT, AP, SY ...)."""
+    v = str(value_text or "").strip().upper().replace(" ", "")
+    u = str(unc_text or "").strip().upper().replace(" ", "")
+    if not v or not u:
+        return None
+    m = re.fullmatch(r"[-+]?(\d*)(?:\.(\d*))?(?:E([-+]?\d+))?", v)
+    if not m:
+        return None
+    dec = len(m.group(2) or "")
+    scale = 10.0 ** (-dec) * (10.0 ** int(m.group(3)) if m.group(3) else 1.0)
+    a = re.fullmatch(r"\+(\d+)-(\d+)", u)
+    if a:
+        return (int(a.group(1)) * scale, int(a.group(2)) * scale)
+    if u.isdigit():
+        return int(u) * scale
+    return None
+
+
+def unc_text(u):
+    if u is None:
+        return ""
+    if isinstance(u, tuple):
+        return f"+{u[0]:.3g}-{u[1]:.3g}"
+    return f"{u:.3g}"
 
 
 def _value(text):
@@ -121,23 +156,35 @@ def clean_multipolarity(m):
     return "+".join(parts), "; ".join(note)
 
 
-def run_briccs(exe, z, e_kev, mult, mixing=None, timeout=30):
-    """Call briccs; returns ({shell: alpha}, total alpha or None, [messages])."""
-    cmd = [exe, "-Z", str(int(z)), "-g", f"{e_kev:g}", "-L", mult, "-a"]
+def run_briccs(exe, z, e_kev, mult, mixing=None, timeout=30, e_text=None, de=None,
+               mr_text=None, dmr=None):
+    """Call briccs; returns ({shell: alpha}, total, [messages], {shell: unc},
+    total unc).  e_text / de and mr_text / dmr: ENSDF value and uncertainty
+    texts (NDS style), passed on so BrIcc includes them in its uncertainties."""
+    cmd = [exe, "-Z", str(int(z)), "-g", (e_text or f"{e_kev:g}").replace(" ", "")]
+    if de and str(de).strip().isdigit():
+        cmd += ["-e", str(de).strip()]
+    cmd += ["-L", mult, "-a"]
     if mixing is not None and "+" in mult:
-        cmd += ["-d", f"{mixing:+g}"]
+        mt = (mr_text or "").replace(" ", "")
+        cmd += ["-d", mt if re.fullmatch(r"[-+]?\d*\.?\d+(?:[Ee][-+]?\d+)?", mt or "")
+                else f"{mixing:+g}"]
+        d = (dmr or "").replace(" ", "")
+        if re.fullmatch(r"\d+|\+\d+-\d+", d):
+            cmd += ["-u", d]
     env = dict(os.environ, BrIccHome=os.path.dirname(exe))
     r = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=timeout)
     return parse_xml(r.stdout)
 
 
 def parse_xml(text):
-    shells, total, msgs = {}, None, []
+    """-> ({shell: alpha}, total, [messages], {shell: abs unc}, total unc)."""
+    shells, total, msgs, uncs, total_unc = {}, None, [], {}, None
     try:
         # briccs pads empty fields with NUL characters (not allowed in XML)
         root = ET.fromstring(text.replace("\x00", " ").strip())
     except ET.ParseError as exc:
-        return {}, None, [f"BrIcc output not readable: {exc}"]
+        return {}, None, [f"BrIcc output not readable: {exc}"], {}, None
     for el in root.iter():
         if el.tag in ("ERROR", "WARNING"):
             msg = " ".join((el.text or "").split())
@@ -151,11 +198,15 @@ def parse_xml(text):
         val = _value(el.text)
         if val is None:
             continue
+        tok = (el.text or "").split()
+        u = abs_unc(tok[0] if tok else "", el.get("DCC", ""))
         if shell == "Tot":
-            total = val
+            total, total_unc = val, u
         elif shell in SUBSHELLS:
             shells[shell] = val
-    return shells, total, msgs
+            if u is not None:
+                uncs[shell] = u
+    return shells, total, msgs, uncs, total_unc
 
 
 def build(transitions, exe, origin, out=OUT_FILE, log=print):
@@ -169,17 +220,19 @@ def build(transitions, exe, origin, out=OUT_FILE, log=print):
         mult, note = clean_multipolarity(g.get("M"))
         mixing = _num(g.get("MR")) if g.get("MR") else None
         notes = [note] if note else []
-        shells, total = {}, None
+        shells, total, uncs, total_unc = {}, None, {}, None
         if g.get("E") is None or z is None:
             notes.append("transition energy unknown")
         elif mult:
-            key = (z, round(g["E"], 3), mult, mixing)
+            key = (z, g.get("Etext"), g.get("DE"), mult, g.get("MR"), g.get("DMR"))
             if key not in cache:
                 try:
-                    cache[key] = run_briccs(exe, z, g["E"], mult, mixing)
+                    cache[key] = run_briccs(exe, z, g["E"], mult, mixing, e_text=g.get("Etext"),
+                                            de=g.get("DE"), mr_text=g.get("MR"),
+                                            dmr=g.get("DMR"))
                 except Exception as exc:
-                    cache[key] = ({}, None, [f"BrIcc failed: {exc}"])
-            shells, total, msgs = cache[key]
+                    cache[key] = ({}, None, [f"BrIcc failed: {exc}"], {}, None)
+            shells, total, msgs, uncs, total_unc = cache[key]
             notes += msgs
             if "+" in mult and mixing is None:
                 notes.append("mixing ratio not in ENSDF: BrIcc's assumed value used")
@@ -188,10 +241,17 @@ def build(transitions, exe, origin, out=OUT_FILE, log=print):
         rows.append({
             "parent": g["parent"], "parent_ex_keV": f"{g['parent_ex_keV']:g}",
             "transition_keV": g.get("Etext") or (f"{g['E']:g}" if g.get("E") is not None else ""),
+            "transition_unc": unc_text(abs_unc(g.get("Etext"), g.get("DE"))),
             "multipolarity": g.get("M") or "", "mixing_ratio": g.get("MR") or "",
-            "gamma_ri": _fmt(g.get("RI")), "gamma_ti": _fmt(g.get("TI")),
-            "cc_ensdf": _fmt(g.get("CC")), "alpha_total": _fmt(total),
+            "mixing_unc": unc_text(abs_unc(g.get("MR"), g.get("DMR"))),
+            "gamma_ri": _fmt(g.get("RI")),
+            "gamma_ri_unc": unc_text(abs_unc(g.get("RItext"), g.get("DRI"))),
+            "gamma_ti": _fmt(g.get("TI")),
+            "cc_ensdf": _fmt(g.get("CC")),
+            "cc_ensdf_unc": unc_text(abs_unc(g.get("CCtext"), g.get("DCC"))),
+            "alpha_total": _fmt(total), "alpha_total_unc": unc_text(total_unc),
             "shells": ";".join(f"{s}={shells[s]:.4g}" for s in SUBSHELLS if s in shells),
+            "shells_unc": ";".join(f"{s}={unc_text(uncs[s])}" for s in SUBSHELLS if s in uncs),
             "source": g["source"] + (" + BrIcc (BrIccFO)" if shells else ""),
             "notes": "; ".join(dict.fromkeys(n for n in notes if n)),
         })
