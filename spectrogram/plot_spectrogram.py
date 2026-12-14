@@ -1512,7 +1512,7 @@ function brAddDaughter(v, ion) {
   _REG_WHAT[key] = 'DAUGHTER box ' + (BR_KEYS.length + 1);
   BR_KEYS.push(key);
   var row = document.createElement('div');
-  row.className = 'opt-grp'; row.id = 'brRow' + S;
+  row.className = 'opt-grp box-row'; row.id = 'brRow' + S;
   row.title = 'Box around one DAUGHTER line: fitted on its own as C + A·(1 − e^(-t/τ))';
   row.innerHTML =
     '<span class="br-name"></span>' +
@@ -3082,7 +3082,7 @@ def _box_row(key, what, title):
     """One drawn-box row of the Decay Fit popout: Draw button, t and f fields, Clear."""
     S = {"s": "", "b": "B", "m": "M"}[key]
     arg = "" if key == "s" else f"'{key}'"
-    return f"""    <div class="opt-grp" title="{title}">
+    return f"""    <div class="opt-grp box-row" title="{title}">
       <span>{what}</span>
       <button id="regDrawBtn{S}" onclick="startRegionDraw({arg})"
               title="Close this dialog and drag the {what.lower()} on the 2-D plot">Draw</button>
@@ -3106,7 +3106,7 @@ def branching_pane_html(prefs):
     boxes overlap."""
     g = prefs.get("gammaR", prefs.get("gamma", ""))
     return f"""    <div class="sim-body dpane" id="dpaneR" role="tabpanel" aria-labelledby="dtabR" style="display:none;">
-    <div class="opt-grp" title="Box around the PARENT peak: fitted on its own as A·e^(-t/τ) + C">
+    <div class="opt-grp box-row" title="Box around the PARENT peak: fitted on its own as A·e^(-t/τ) + C">
       <span>Parent Box</span>
       <button id="regDrawBtnP" onclick="startRegionDraw('p')"
               title="Close this dialog and drag the parent box on the 2-D plot">Draw</button>
@@ -3518,7 +3518,13 @@ def build_page(freq, time, power, title, log_scale=True, n_avg=1, file_path=None
            text-transform: uppercase; letter-spacing: .06em; padding: 6px 14px;
            margin-bottom: -1px; cursor: pointer; }}
   .dtab:hover {{ color: #e5e7eb; }}
-  #decayModal .sim-dialog {{ width: min(880px, calc(100vw - 32px)); }}
+  #decayModal .sim-dialog {{ width: min(1380px, calc(100vw - 32px)); }}
+  /* box rows (Draw, t, f, Ion, buttons) stay on one line */
+  #decayModal .opt-grp.box-row {{ flex-wrap: nowrap; white-space: nowrap; }}
+  #brDaughters {{ display: flex; flex-direction: column; gap: 12px; }}
+  #brDaughters:empty {{ display: none; }}
+  #dpaneR .box-row > span:first-child {{ min-width: 122px; }}   /* fields line up across rows */
+  #decayModal .sim-dialog {{ overflow-x: auto; }}
   .opt-grp span.dbox-note {{ font-size: 11px; color: #9ca3af; text-transform: none;
                              letter-spacing: normal; font-weight: 400; }}
   .dtab.active {{ color: #f97316; background: #1f2937; border-color: #374151;
