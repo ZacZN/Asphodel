@@ -1232,19 +1232,19 @@ var _regLoaded  = false;   // saved region read back from the server yet?
 //    daughter box), 'm' (suffix "M": mother box). The heatmap shows the open
 //    tab's box(es).
 var DECAY_TAB = 's';
-var _SFX = {s: '', b: 'B', m: 'M'};
+var _SFX = {s: '', b: 'B', m: 'M', r: 'R', p: 'P'};   // + d1, d2 ... (Branching daughter boxes)
 function _did(id, key) { return id + _SFX[key || DECAY_TAB]; }
 function _d(id, key)   { return document.getElementById(_did(id, key)); }
 function decayTab(tab, save) {
-  DECAY_TAB = tab === 'b' ? 'b' : 's';
-  ['s', 'b'].forEach(function(t) {
+  DECAY_TAB = (tab === 'b' || tab === 'r') ? tab : 's';
+  ['s', 'b', 'r'].forEach(function(t) {
     var on = t === DECAY_TAB, T = t.toUpperCase();
     var btn = document.getElementById('dtab' + T);
     btn.classList.toggle('active', on);
     btn.setAttribute('aria-selected', on ? 'true' : 'false');
     document.getElementById('dpane' + T).style.display = on ? '' : 'none';
   });
-  if (save !== false) savePref('decayTab', DECAY_TAB === 'b' ? 'bateman' : 'standard');
+  if (save !== false) savePref('decayTab', {b: 'bateman', r: 'branching'}[DECAY_TAB] || 'standard');
   _regSync();
 }
 
@@ -1278,6 +1278,15 @@ function _regShownBoxes() {
   if (DECAY_TAB === 's') {
     var v = _regBoxValues('s');
     if (_regIsBox('s') && v) out.push({v: v, color: '#f97316', fill: 'rgba(249,115,22,0.08)', label: ''});
+  } else if (DECAY_TAB === 'r') {
+    var pv = _regBoxValues('p');
+    if (pv) out.push({v: pv, color: '#38bdf8', fill: 'rgba(56,189,248,0.08)',
+                      label: 'Parent' + (_brIon('p') ? ': ' + _brIon('p') : '')});
+    BR_KEYS.forEach(function(k, i) {
+      var dv = _regBoxValues(k);
+      if (dv) out.push({v: dv, color: '#f97316', fill: 'rgba(249,115,22,0.08)',
+                        label: 'D' + (i + 1) + (_brIon(k) ? ': ' + _brIon(k) : '')});
+    });
   } else {
     var m = _regBoxValues('m'), d = _regBoxValues('b');
     if (m) out.push({v: m, color: '#38bdf8', fill: 'rgba(56,189,248,0.08)', label: 'Mother'});
@@ -1407,6 +1416,8 @@ function _initRegion(v, vB, vM) {
     if (d.box)  _regSetFields(d.box, 's');
     if (d.boxB) _regSetFields(d.boxB, 'b');
     if (d.boxM) _regSetFields(d.boxM, 'm');
+    _brRestore(d.brBoxes || []);
+    if (document.getElementById('decayTitleBoxR')) document.getElementById('decayTitleBoxR').value = d.titleR || '';
     _d('decayTitleBox', 's').value = d.title || '';
     _d('decayTitleBox', 'b').value = d.titleB || '';
     _regSync();
@@ -1414,7 +1425,8 @@ function _initRegion(v, vB, vM) {
   }).catch(function() { _regLoaded = true; });
 }
 
-var _REG_WHAT = {s: 'the decay-fit region', m: 'the MOTHER region', b: 'the DAUGHTER region'};
+var _REG_WHAT = {s: 'the decay-fit region', m: 'the MOTHER region', b: 'the DAUGHTER region',
+                 p: 'the PARENT box'};
 // key: which box to draw ('s', 'm' or 'b'); default: the open tab's box
 function startRegionDraw(key) {
   _regTarget = key || DECAY_TAB;
@@ -1469,6 +1481,10 @@ function _boxWindow(key, what) {
 //   Bateman: daughter box frequencies (fMin/fMax), mother box frequencies
 //   (pMin/pMax), time = where the two boxes overlap.
 function decayWindow() {
+  if (DECAY_TAB === 'r') {                 // Branching: the parent box (Suggest lists its ions)
+    var pw = _boxWindow('p', 'the parent box');
+    return {tMin: pw.tMin, tMax: pw.tMax, fMin: pw.fMin, fMax: pw.fMax};
+  }
   if (DECAY_TAB === 'b') {
     var m = _boxWindow('m', 'the mother box'), d = _boxWindow('b', 'the daughter box');
     var t0 = Math.max(m.tMin, d.tMin), t1 = Math.min(m.tMax, d.tMax);
@@ -1480,6 +1496,139 @@ function decayWindow() {
             tMin: +document.getElementById('tMin').value, tMax: +document.getElementById('tMax').value};
   }
   return _boxWindow('s', 'a region (or choose "sliders")');
+}
+
+// ── Branching Fit tab: a parent box + any number of daughter boxes ──────────
+//    keys 'p' (suffix P) and 'd1', 'd2' ... (suffix D1, D2 ...), each with an ion
+var BR_KEYS = [];          // daughter box keys, in order
+var _brNext = 1;
+function _brIon(key) {
+  var el = document.getElementById('brIon' + _SFX[key]);
+  return el ? el.value.trim() : '';
+}
+function brAddDaughter(v, ion) {
+  var key = 'd' + (_brNext++), S = key.toUpperCase();
+  _SFX[key] = S;
+  _REG_WHAT[key] = 'DAUGHTER box ' + (BR_KEYS.length + 1);
+  BR_KEYS.push(key);
+  var row = document.createElement('div');
+  row.className = 'opt-grp'; row.id = 'brRow' + S;
+  row.title = 'Box around one DAUGHTER line: fitted on its own as C + A·(1 − e^(-t/τ))';
+  row.innerHTML =
+    '<span class="br-name"></span>' +
+    '<button id="regDrawBtn' + S + '" onclick="startRegionDraw(&#39;' + key + '&#39;)" title="Close this dialog and drag this daughter box on the 2-D plot">Draw</button>' +
+    '<span>t (s)</span><input type="number" id="regT0' + S + '" step="any" style="width:72px;" oninput="regFieldsChanged()">' +
+    '<label>–</label><input type="number" id="regT1' + S + '" step="any" style="width:72px;" oninput="regFieldsChanged()">' +
+    '<span>f (Hz)</span><input type="number" id="regF0' + S + '" step="any" style="width:104px;" oninput="regFieldsChanged()">' +
+    '<label>–</label><input type="number" id="regF1' + S + '" step="any" style="width:104px;" oninput="regFieldsChanged()">' +
+    '<span>Ion</span><input type="text" id="brIon' + S + '" placeholder="e.g. 207Tl81+" style="width:110px;" oninput="saveSession(); _regDrawShape()" title="The daughter ion (with charge): used for the q² correction and the expected branch">' +
+    '<button onclick="brSuggest(&#39;' + key + '&#39;)" title="List simulated ions inside this box">Ions ▾</button>' +
+    '<button onclick="brRemoveDaughter(&#39;' + key + '&#39;)" title="Remove this daughter box">Remove</button>';
+  document.getElementById('brDaughters').appendChild(row);
+  if (v) _regSetFields(v, key);
+  if (ion) document.getElementById('brIon' + S).value = ion;
+  _brRename();
+  if (v === undefined) saveSession();
+  return key;
+}
+function brRemoveDaughter(key) {
+  var row = document.getElementById('brRow' + _SFX[key]);
+  if (row) row.remove();
+  BR_KEYS = BR_KEYS.filter(function(k) { return k !== key; });
+  _brRename();
+  _regDrawShape();
+  saveSession();
+}
+function _brRename() {
+  BR_KEYS.forEach(function(k, i) {
+    var row = document.getElementById('brRow' + _SFX[k]);
+    if (row) row.querySelector('.br-name').textContent = 'Daughter Box ' + (i + 1);
+    _REG_WHAT[k] = 'DAUGHTER box ' + (i + 1);
+  });
+}
+function _brState() {
+  var out = [{key: 'p', v: _regBoxValues('p'), ion: _brIon('p')}];
+  BR_KEYS.forEach(function(k) { out.push({key: k, v: _regBoxValues(k), ion: _brIon(k)}); });
+  return out;
+}
+function _brRestore(list) {
+  BR_KEYS.slice().forEach(function(k) {
+    var row = document.getElementById('brRow' + _SFX[k]); if (row) row.remove();
+  });
+  BR_KEYS = [];
+  (list || []).forEach(function(b) {
+    if (!b) return;
+    if (b.key === 'p') {
+      if (b.v) _regSetFields(b.v, 'p');
+      document.getElementById('brIonP').value = b.ion || '';
+    } else {
+      brAddDaughter(b.v || null, b.ion || '');
+    }
+  });
+  if (!BR_KEYS.length) brAddDaughter(null, '');
+  _regDrawShape();
+}
+// simulated ions inside one box -> click to use as that box's ion
+async function brSuggest(key) {
+  var list = document.getElementById('brSugList');
+  var st = document.getElementById('decaySugStatusR');
+  list.innerHTML = '';
+  var w;
+  try { w = _boxWindow(key, key === 'p' ? 'the parent box' : 'this daughter box'); }
+  catch (e) { st.textContent = '✗ ' + e.message; st.style.color = '#f87171'; return; }
+  st.textContent = 'Looking…'; st.style.color = '#fbbf24';
+  try {
+    var r = await fetch('/region-ions', {method: 'POST', headers: {'Content-Type': 'application/json'},
+                                         body: JSON.stringify({fMin: w.fMin, fMax: w.fMax})});
+    var d = await r.json();
+    if (!r.ok) { st.textContent = '✗ ' + (d.error || 'error'); st.style.color = '#f87171'; return; }
+    if (!d.hits.length) { st.textContent = 'No simulated ions in that box'; st.style.color = '#fbbf24'; return; }
+    st.textContent = d.n + ' ion' + (d.n === 1 ? '' : 's') + ' in the box: click one';
+    st.style.color = '#4ade80';
+    d.hits.forEach(function(l) {
+      var it = document.createElement('div');
+      it.className = 'item' + (l.excluded ? ' ex' : ''); it.tabIndex = 0;
+      it.textContent = l.ion + ', h' + l.h + '   (' + Math.round(l.df).toLocaleString('en-GB') + ' Hz from centre)';
+      it.onclick = function() {
+        document.getElementById('brIon' + _SFX[key]).value = l.ion;
+        list.innerHTML = ''; st.textContent = '';
+        _regDrawShape(); saveSession();
+      };
+      list.appendChild(it);
+    });
+  } catch (e) { st.textContent = '✗ ' + e.message; st.style.color = '#f87171'; }
+}
+
+// Run: every box fitted on its own (spectrogram/branching_fit.py), over the
+// time range where all the boxes overlap
+async function runBranchingFit() {
+  var status = document.getElementById('decayStatusR');
+  status.textContent = 'Launching…'; status.style.color = '#fbbf24';
+  try {
+    var p = _boxWindow('p', 'the parent box');
+    if (!BR_KEYS.length) throw new Error('add at least one daughter box');
+    var t0 = p.tMin, t1 = p.tMax, daughters = [];
+    BR_KEYS.forEach(function(k, i) {
+      var w = _boxWindow(k, 'daughter box ' + (i + 1));
+      t0 = Math.max(t0, w.tMin); t1 = Math.min(t1, w.tMax);
+      daughters.push({fMin: w.fMin, fMax: w.fMax, ion: _brIon(k)});
+    });
+    if (!(t1 > t0)) throw new Error('the boxes do not all overlap in time');
+    var g = document.getElementById('gammaValR').value.trim();
+    var payload = {
+      tMin: t0, tMax: t1,
+      nAvg: Math.max(1, Math.round(+document.getElementById('nAvg').value || 1)),
+      gamma: g !== '' ? +g : null,
+      parent: {fMin: p.fMin, fMax: p.fMax, ion: _brIon('p')},
+      daughters: daughters,
+      titleFull: document.getElementById('decayTitleBoxR').value.trim() || null
+    };
+    var r = await fetch('/run-branching-fit', {method: 'POST', headers: {'Content-Type': 'application/json'},
+                                               body: JSON.stringify(payload)});
+    var data = await r.json();
+    if (r.ok) { status.textContent = 'Fitting…'; status.title = ''; _watchDecayFit(data.id, status); }
+    else { status.textContent = '✗ ' + (data.error || 'Error'); status.style.color = '#f87171'; }
+  } catch (e) { status.textContent = '✗ ' + e.message; status.style.color = '#f87171'; }
 }
 
 // ── Decay-fit title: pick from simulated ions inside the fit region ─────────
@@ -2949,6 +3098,58 @@ def _box_row(key, what, title):
     </div>"""
 
 
+def branching_pane_html(prefs):
+    """Controls of the "Branching Fit" tab (ids end in "R"): a drawn PARENT
+    box ("P") and any number of DAUGHTER boxes ("D1", "D2" ..., rows added by
+    the page's JavaScript), each with the ion it holds.  Every box is fitted on
+    its own (spectrogram/branching_fit.py) over the time range where all the
+    boxes overlap."""
+    g = prefs.get("gammaR", prefs.get("gamma", ""))
+    return f"""    <div class="sim-body dpane" id="dpaneR" role="tabpanel" aria-labelledby="dtabR" style="display:none;">
+    <div class="opt-grp" title="Box around the PARENT peak: fitted on its own as A·e^(-t/τ) + C">
+      <span>Parent Box</span>
+      <button id="regDrawBtnP" onclick="startRegionDraw('p')"
+              title="Close this dialog and drag the parent box on the 2-D plot">Draw</button>
+      <span>t (s)</span>
+      <input type="number" id="regT0P" step="any" style="width:72px;" oninput="regFieldsChanged()">
+      <label>–</label>
+      <input type="number" id="regT1P" step="any" style="width:72px;" oninput="regFieldsChanged()">
+      <span>f (Hz)</span>
+      <input type="number" id="regF0P" step="any" style="width:104px;" oninput="regFieldsChanged()">
+      <label>–</label>
+      <input type="number" id="regF1P" step="any" style="width:104px;" oninput="regFieldsChanged()">
+      <span>Ion</span>
+      <input type="text" id="brIonP" placeholder="e.g. m207Tl80+" style="width:110px;"
+             oninput="saveSession()" title="The parent ion (with charge): its charge is used for the q² correction and the expected branches">
+      <button onclick="brSuggest('p')" title="List simulated ions inside this box">Ions ▾</button>
+      <button onclick="clearRegionBox('p')" title="Remove this box">Clear</button>
+    </div>
+    <div id="brDaughters"></div>
+    <div class="opt-grp">
+      <button onclick="brAddDaughter()" title="Add a box for another decay channel (draw it around that daughter's line)">+ Add Daughter Box</button>
+      <span class="dbox-note">Each box is fitted on its own (parent: decay; daughters: growth), over the time range where all boxes overlap.</span>
+    </div>
+    <div id="brSugList" class="srch-list"></div>
+    <div class="opt-grp" style="width:100%;" title="Title of the branching-fit plot. Empty = automatic (parent → daughters)">
+      <span>Title</span>
+      <input type="text" id="decayTitleBoxR" placeholder="automatic (parent → daughters)"
+             style="flex:1; width:auto; min-width:260px;" oninput="saveSession()">
+      <span id="decaySugStatusR" class="dsug-status"></span>
+    </div>
+    <div id="decaySugListR" class="srch-list"></div>
+    <div class="opt-grp">
+      <span style="text-transform:none;">γ</span>
+      <input type="number" id="gammaValR" min="0" step="0.01" placeholder="γ"
+             title="Lorentz factor γ (optional: c.o.m. half-lives)" style="width:64px;" value="{g}"
+             oninput="savePref('gammaR', this.value)">
+    </div>
+    <div class="opt-grp">
+      <button onclick="runDecayFit()">Run Branching Fit</button>
+      <span id="decayStatusR" class="decay-status"></span>
+    </div>
+    </div>"""
+
+
 def decay_pane_html(tab, prefs, reg_box_mode):
     """Controls of one Decay Fit tab: "s" = Standard Fit (exponential decay),
     "b" = Bateman Fit. The tabs are independent: each has its own region,
@@ -3070,7 +3271,7 @@ def build_page(freq, time, power, title, log_scale=True, n_avg=1, file_path=None
     _saved_pmax   = str(_prefs.get("parentMax", ""))
     _saved_srch_w = str(_prefs.get("srchWidth", "10"))
     # Decay Fit popout: tab open at start (old "bateman" checkbox pref as fallback)
-    _decay_tab = {"bateman": "b", "standard": "s"}.get(_prefs.get("decayTab"),
+    _decay_tab = {"bateman": "b", "standard": "s", "branching": "r"}.get(_prefs.get("decayTab"),
                                                          "b" if _prefs.get("bateman") else "s")
     _chk_bars3d     = "" if _prefs.get("bars3d") == "0" else "checked"   # bars by default
     _chk_surface3d  = "" if _chk_bars3d else "checked"
@@ -3112,10 +3313,14 @@ def build_page(freq, time, power, title, log_scale=True, n_avg=1, file_path=None
     _reg_init_js_m = json.dumps([float(v) for v in _rbm]
                                 if isinstance(_rbm, list) and len(_rbm) == 4 else None)
     _decay_pane_b = decay_pane_html("b", _prefs, True)
-    if _decay_tab == "b":   # open on the Bateman tab: swap which pane starts hidden
+    _decay_pane_r = branching_pane_html(_prefs)
+    if _decay_tab in ("b", "r"):   # open on another tab: swap which pane starts hidden
         _decay_pane_s = _decay_pane_s.replace('role="tabpanel" aria-labelledby="dtabS">',
                                               'role="tabpanel" aria-labelledby="dtabS" style="display:none;">', 1)
-        _decay_pane_b = _decay_pane_b.replace(' style="display:none;">', '>', 1)
+        if _decay_tab == "b":
+            _decay_pane_b = _decay_pane_b.replace(' style="display:none;">', '>', 1)
+        else:
+            _decay_pane_r = _decay_pane_r.replace(' style="display:none;">', '>', 1)
     _sim_panel = sim_panel_html()
     _bl = bl_info or {}
     _bl_panel = baseline_panel_html(_bl)
@@ -3433,9 +3638,12 @@ def build_page(freq, time, power, title, log_scale=True, n_avg=1, file_path=None
               title="Single exponential A·e^(-t/τ) (+ C)">Standard Fit</button>
       <button id="dtabB" class="dtab" role="tab" aria-controls="dpaneB" onclick="decayTab('b')"
               title="Bateman two-member chain A→B→C (optionally parent + daughter together)">Bateman Fit</button>
+      <button id="dtabR" class="dtab" role="tab" aria-controls="dpaneR" onclick="decayTab('r')"
+              title="Parent decay and the growth of each daughter line, every box fitted on its own: checks the branching ratios">Branching Fit</button>
     </div>
 {_decay_pane_s}
 {_decay_pane_b}
+{_decay_pane_r}
    </div>
   </div>
   <div id="generalModal" class="sim-modal" onclick="if(event.target===this) modalClose('generalModal')">
@@ -3876,6 +4084,8 @@ function _sessionState() {{
       regBoxM: _regLoaded ? _regBoxValues('m') : undefined,     // Bateman mother box
       decayTitle:  _regLoaded ? document.getElementById('decayTitleBox').value : undefined,
       decayTitleB: _regLoaded ? document.getElementById('decayTitleBoxB').value : undefined,
+      brBoxes:     _regLoaded ? _brState() : undefined,                  // Branching Fit boxes
+      decayTitleR: _regLoaded ? document.getElementById('decayTitleBoxR').value : undefined,
       camera: cam
     }}
   }};
@@ -3918,6 +4128,7 @@ window.addEventListener('beforeunload', function() {{
 // ── Main update functions ────────────────────────────────────────────────────
 
 async function runDecayFit() {{
+  if (DECAY_TAB === 'r') return runBranchingFit();
   var bateman = DECAY_TAB === 'b';          // the tab whose Run was pressed
   var status  = _d('decayStatus');
   status.textContent = 'Launching…';
@@ -4485,7 +4696,11 @@ def serve(html, state):
                                  "boxB": rbb if isinstance(rbb, list) and len(rbb) == 4 else None,
                                  "boxM": (view.get("regBoxM") if isinstance(view.get("regBoxM"), list)
                                           and len(view.get("regBoxM")) == 4 else None),
-                                 "titleB": view.get("decayTitleB") or ""})
+                                 "titleB": view.get("decayTitleB") or "",
+                                 "brBoxes": [b for b in (view.get("brBoxes") or [])
+                                             if isinstance(b, dict)]
+                                            if isinstance(view.get("brBoxes"), list) else [],
+                                 "titleR": view.get("decayTitleR") or ""})
 
             elif url.path == "/decay-fit-status":
                 # state of a fit started by /run-decay-fit: running (still fitting),
@@ -4719,6 +4934,50 @@ def serve(html, state):
                 except Exception as exc:
                     self._send(500, {"error": str(exc)})
 
+            elif self.path == "/run-branching-fit":
+                # Branching Fit tab: parent box + daughter boxes, each fitted on its own
+                try:
+                    body = self._body()
+                    if not STATE.get("npz_path"):
+                        raise ValueError("no file loaded")
+                    script = os.path.join(_HERE, "branching_fit.py")
+                    if not os.path.isfile(script):
+                        raise FileNotFoundError(f"branching_fit.py not found at {script}")
+                    par = body["parent"]
+                    if not body.get("daughters"):
+                        raise ValueError("add at least one daughter box")
+
+                    def _ion(x):
+                        x = str(x or "").strip()
+                        return x if x else "-"
+                    cmd = [sys.executable, script, STATE["npz_path"],
+                           "--parent", repr(float(par["fMin"])), repr(float(par["fMax"])),
+                           _ion(par.get("ion")),
+                           "--tmin", str(float(body["tMin"])), "--tmax", str(float(body["tMax"])),
+                           "--time-avg", str(int(body.get("nAvg", 1)))]
+                    for d in body["daughters"]:
+                        cmd += ["--daughter", repr(float(d["fMin"])), repr(float(d["fMax"])),
+                                _ion(d.get("ion"))]
+                    if STATE.get("baseline"):
+                        blw = STATE["baseline"]["window"]
+                        cmd += ["--baseline", json.dumps(STATE["baseline"]["params"]),
+                                "--baseline-window", repr(float(blw[0])), repr(float(blw[1]))]
+                    if body.get("gamma") is not None:
+                        cmd += ["--gamma", str(float(body["gamma"]))]
+                    if body.get("titleFull"):
+                        cmd += ["--title-full", str(body["titleFull"])]
+                    fid   = str(next(_fit_ids))
+                    ready = os.path.join(FIT_DIR, f"fit{fid}.ready")
+                    err   = os.path.join(FIT_DIR, f"fit{fid}.err")
+                    env   = dict(os.environ, ASPHODEL_READY_FILE=ready)
+                    with open(err, "wb") as errfh:
+                        proc = _subprocess.Popen(cmd, env=env, stderr=errfh,
+                                                 stdout=logcapture.child_stdio().get("stdout"))
+                    FITS[fid] = {"proc": proc, "ready": ready, "err": err}
+                    self._send(200, {"status": "launched", "id": fid})
+                except Exception as exc:
+                    self._send(500, {"error": str(exc)})
+
             elif self.path == "/region-ions":
                 # simulated lines (current PID settings) inside [fMin, fMax],
                 # T1/2-cut ions included (greyed in the list), nearest to the
@@ -4817,7 +5076,8 @@ def serve(html, state):
                             if isinstance(body.get("view"), dict):
                                 new_view = dict(body["view"])
                                 old_view = sess.get("view") if isinstance(sess.get("view"), dict) else {}
-                                for k in ("regBox", "decayTitle", "regBoxB", "decayTitleB", "regBoxM"):   # page not ready yet
+                                for k in ("regBox", "decayTitle", "regBoxB", "decayTitleB", "regBoxM",
+                                          "brBoxes", "decayTitleR"):   # page not ready yet
                                     if k not in new_view and k in old_view:
                                         new_view[k] = old_view[k]
                                 sess["view"] = new_view
@@ -4839,7 +5099,7 @@ def serve(html, state):
                                         "parentMin", "parentMax", "bars3d", "fullOpen", "colorscale", "decayRegion",
                                         "heatColorscale", "solidColor",
                                         "logPlot", "residuals", "srchWidth",
-                                        "gammaB", "hideParams", "hideParamsB"):
+                                        "gammaB", "hideParams", "hideParamsB", "gammaR"):
                         raise ValueError(f"unknown pref key: {pref_key!r}")
                     with _PREFS_LOCK:
                         prefs = read_prefs()
