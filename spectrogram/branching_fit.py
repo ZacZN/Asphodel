@@ -6,6 +6,7 @@ to check the branching ratios of the decay channels.
 
     python branching_fit.py FILE --parent FMIN FMAX ION
                                  --daughter FMIN FMAX ION [--daughter ...]
+                                 [--daughter-halflife S|auto|- ...]
                                  [--tmin T] [--tmax T] [--time-avg N] [--gamma G]
                                  [--title-full TEXT] [--baseline JSON --baseline-window A B]
 
@@ -15,10 +16,19 @@ Each box's power is integrated over its frequency window in every time frame
 (as in decay_fit.py), over the common time range, with u = t − t_start:
 
     parent      I_P(u) = A_P·e^(−u/τ_P) + C_P
-    daughter i  I_i(u) = C_i + A_i·(1 − e^(−u/τ_i))
+    daughter i  I_i(u) = B_i + D0_i·e^(−λ_i u)
+                         + A_i·λ/(λ − λ_i)·(e^(−λ_i u) − e^(−λ u)),   λ = 1/τ_i
 
-each with its own free A, τ, C (two-pass fit with the error model of
-decay_fit.py).  A daughter fed by this parent grows with the parent's TOTAL
+with λ_i the daughter's own decay constant in the lab, fixed from its known
+half-life (rest frame × γ): B is a flat background, D0 the daughter ions
+already there at the start (they decay too).  A keeps the meaning of the
+flat model C + A·(1 − e^(−u/τ)), which is used when the daughter does not
+decay (stable or T½ box cleared).  The daughter half-life is by default the
+value for this ion (charge-state internal conversion, decay tables) when
+known, else NUBASE2020 for the atom; the fit is also repeated with every
+known value (atom and ion) for comparison.  Its uncertainty is put in A and
+τ by refitting at the ends of its 68 % range.  Every fit has its own free
+A, τ (two-pass fit with the error model of decay_fit.py).  A daughter fed by this parent grows with the parent's TOTAL
 decay constant, whatever its branch, so every τ_i should equal τ_P: the plot
 compares them.  The branch is in the amplitude:
 
@@ -67,6 +77,10 @@ def parse_args(argv=None):
     p.add_argument("--daughter", nargs=3, action="append", required=True,
                    metavar=("FMIN", "FMAX", "ION"),
                    help="a daughter box (repeat for each channel); ion '-' if none")
+    p.add_argument("--daughter-halflife", action="append", default=None, metavar="S",
+                   help="the daughter's own half-life (rest frame, s), one per --daughter in "
+                        "the same order: a number, 'auto' (ion value if known, else NUBASE "
+                        "atom) or '-' (the daughter does not decay). Default: auto")
     p.add_argument("--tmin", type=float, default=None)
     p.add_argument("--tmax", type=float, default=None)
     p.add_argument("--time-avg", type=int, default=None)
@@ -76,6 +90,10 @@ def parse_args(argv=None):
     p.add_argument("--baseline-window", type=float, nargs=2, default=None)
     a = p.parse_args(argv)
     a.skip = [0, 0]
+    dh = a.daughter_halflife or []
+    if len(dh) > len(a.daughter):
+        sys.exit("Error: more --daughter-halflife than --daughter.")
+    a.daughter_halflife = list(dh) + ["auto"] * (len(a.daughter) - len(dh))
     a.baseline_params = None
     if a.baseline is not None:
         if a.baseline_window is None:
@@ -96,27 +114,64 @@ def _growth(u, A, tau, C):
     return C + A * (1.0 - np.exp(-u / tau))
 
 
-def fit_box(u, y, kind):
+def growth_model(lam_d):
+    """Growth of a daughter that decays itself (λ_D, lab frame, 1/s):
+
+        B + D0·e^(−λ_D u) + A·λ_P/(λ_P − λ_D)·(e^(−λ_D u) − e^(−λ_P u)),  λ_P = 1/τ
+
+    B: flat background; D0: daughter ions already there at u = 0 (they decay);
+    A: the same growth amplitude as in C + A(1 − e^(−u/τ)) (the two agree for
+    λ_D = 0), so A/A_P still measures the branch.  λ_D = 0 gives the flat
+    model (B and D0 cannot be told apart, so one constant C)."""
+    if not lam_d:
+        return _growth
+
+    def model(u, A, tau, B, D0):
+        lp = 1.0 / tau
+        d = lp - lam_d
+        ed, ep = np.exp(-lam_d * u), np.exp(-lp * u)
+        if abs(d) > 1e-9 * lp:
+            g = lp / d * (ed - ep)
+        else:                                   # λ_P = λ_D
+            g = lp * u * ep
+        return B + D0 * ed + A * g
+    return model
+
+
+def fit_box(u, y, kind, lam_d=0.0, start=None):
     """Two-pass fit (unweighted, then weighted with σ = a·f + b from the
     residuals, as decay_fit.py).  Several starting τ; lowest χ² kept.
-    Returns dict A, tau, C (+ errors), chi2, ndf, sigma, model, error_model."""
-    model = _decay if kind == "decay" else _growth
+    kind "decay" (parent) or "growth" (daughter; lam_d = its own decay
+    constant in the lab, 0 for none).  start: one set of starting values
+    instead of the grid (used for the refits at T½ ± σ).
+    Returns dict A, tau, C or B/D0 (+ errors), chi2, ndf, sigma, model, popt,
+    error_model."""
+    four = kind == "growth" and bool(lam_d)
+    model = _decay if kind == "decay" else growth_model(lam_d)
+    npar = 4 if four else 3
     span = max(u[-1] - u[0], 1e-9)
     n = len(u)
-    if n < 4:
+    if n < npar + 1:
         raise df.FitError(f"only {n} time points in the fit range")
     k = max(1, n // 10)
     y0, y1 = float(np.mean(y[:k])), float(np.mean(y[-k:]))
     if kind == "decay":
-        guess = lambda tau: [max(y0 - y1, 1e-30), tau, y1]
+        starts = [[max(y0 - y1, 1e-30), tau, y1] for tau in (span / 10, span / 3, span, 3 * span)]
         bounds = ([0, 1e-9, -np.inf], [np.inf, np.inf, np.inf])
+    elif four:
+        starts = [[y1 - y0, tau, f * y0, (1 - f) * y0]
+                  for tau in (span / 10, span / 3, span, 3 * span) for f in (0.0, 0.5, 0.9)]
+        bounds = ([-np.inf, 1e-9, -np.inf, 0], [np.inf, np.inf, np.inf, np.inf])
     else:
-        guess = lambda tau: [y1 - y0, tau, y0]
+        starts = [[y1 - y0, tau, y0] for tau in (span / 10, span / 3, span, 3 * span)]
         bounds = ([-np.inf, 1e-9, -np.inf], [np.inf, np.inf, np.inf])
+    if start is not None:
+        starts = [np.clip(start, [b + 1e-12 if np.isfinite(b) else b for b in bounds[0]],
+                          bounds[1])]
     best = None
-    for tau0 in (span / 10, span / 3, span, 3 * span):
+    for p0 in starts:
         try:
-            p1, _ = curve_fit(model, u, y, p0=guess(tau0), bounds=bounds, maxfev=20_000)
+            p1, _ = curve_fit(model, u, y, p0=p0, bounds=bounds, maxfev=20_000)
             sigma, ea, eb, ekind = df.estimate_error_model(u, y, p1, model)
             p2, cov = curve_fit(model, u, y, p0=p1, sigma=sigma, absolute_sigma=True,
                                 bounds=bounds, maxfev=20_000)
@@ -125,14 +180,115 @@ def fit_box(u, y, kind):
         chi2 = float(np.sum(((y - model(u, *p2)) / sigma) ** 2))
         if best is None or chi2 < best["chi2"]:
             perr = np.sqrt(np.clip(np.diag(cov), 0, None))
-            best = {"A": p2[0], "tau": p2[1], "C": p2[2], "dA": perr[0], "dtau": perr[1],
-                    "dC": perr[2], "chi2": chi2, "ndf": n - 3, "sigma": sigma,
-                    "model": model, "popt": p2,
+            best = {"A": p2[0], "tau": p2[1], "dA": perr[0], "dtau": perr[1],
+                    "chi2": chi2, "ndf": n - npar, "sigma": sigma,
+                    "model": model, "popt": p2, "lam_d": lam_d,
                     "error_model": f"σ = {ea:.3g}·I + {eb:.3g}" if ekind == "linear"
                                    else f"σ = {eb:.3g} (constant)"}
+            if four:
+                best.update(B=p2[2], dB=perr[2], D0=p2[3], dD0=perr[3],
+                            C=p2[2] + p2[3], dC=float(np.sqrt(max(cov[2, 2] + cov[3, 3]
+                                                                  + 2 * cov[2, 3], 0))))
+            else:
+                best.update(C=p2[2], dC=perr[2])
     if best is None:
         raise df.FitError(f"the {kind} fit did not converge")
     return best
+
+
+# ---------------------------------------------------------------------------
+# The daughter's own half-life
+# ---------------------------------------------------------------------------
+
+_SRC_LABEL = {"atom": "NUBASE atom", "ion": "this ion", "manual": "typed in", "none": "none"}
+
+
+def daughter_halflives(ion, setting):
+    """Which half-lives to fit a daughter's growth with.
+
+    setting: the --daughter-halflife value (number in s, 'auto' or '-').
+    Returns (main, variants, notes): main is the one the plots use; variants
+    are every known value (atom, ion) plus main if it is typed in.  Each is a
+    dict source, value_s (rest frame; None = no decay), lo_s, hi_s, text."""
+    notes = []
+    known = {"atom": {"usable": False, "note": "no ion name"},
+             "ion": {"usable": False, "note": "no ion name"}}
+    if ion:
+        try:
+            from core import decay_modes
+            known = decay_modes.known_halflives(ion)
+        except Exception as exc:                       # noqa: BLE001
+            notes.append(f"{ion}: known half-lives not available ({exc})")
+
+    def entry(src):
+        k = known[src]
+        v = k["value_s"]
+        if v is not None and not np.isfinite(v):         # stable
+            return {"source": src, "value_s": None, "lo_s": None, "hi_s": None,
+                    "text": "stable"}
+        lo, hi = k.get("lo_s"), k.get("hi_s")
+        text = k.get("text", "")
+        if src == "atom" and v:
+            text = df.format_time(v, (hi - lo) / 2 if lo is not None and hi is not None else None)
+        return {"source": src, "value_s": v, "lo_s": lo, "hi_s": hi, "text": text}
+
+    variants = [entry(s) for s in ("atom", "ion") if known[s].get("usable")]
+    for s in ("atom", "ion"):
+        if not known[s].get("usable") and ion:
+            why = str(known[s].get("note") or "").split(";")[0]
+            what = "charge-state (ion)" if s == "ion" else "NUBASE atom"
+            notes.append(f"{ion}: no {what} half-life ({why})")
+        elif known[s].get("note") and s == "atom" and known[s]["note"] != "stable":
+            notes.append(f"{ion}: NUBASE half-life {known[s]['note']}")
+    setting = str(setting).strip().lower()
+    if setting in ("-", "", "none"):
+        main = {"source": "none", "value_s": None, "lo_s": None, "hi_s": None, "text": ""}
+    elif setting == "auto":
+        main = (next((v for v in variants if v["source"] == "ion"), None)
+                or next((v for v in variants if v["source"] == "atom"), None)
+                or {"source": "none", "value_s": None, "lo_s": None, "hi_s": None, "text": ""})
+    else:
+        val = float(setting)
+        if not val > 0:
+            raise ValueError(f"daughter half-life must be > 0 s (got {setting})")
+        main = next((v for v in variants if v["value_s"]
+                     and abs(v["value_s"] - val) <= 1e-4 * val), None)
+        if main is None:
+            main = {"source": "manual", "value_s": val, "lo_s": None, "hi_s": None,
+                    "text": df.format_time(val, None)}
+            variants.append(main)
+    if not variants or all(v["value_s"] is None for v in variants):
+        variants = [v for v in variants if v is main] or [main]
+    return main, variants, notes
+
+
+def _lam_lab(thalf_rest, gamma):
+    if thalf_rest is None:
+        return 0.0
+    if not gamma:
+        raise df.FitError("γ is needed to turn the daughter's half-life into the lab frame "
+                          "(fill in γ, or clear the daughter T½ boxes)")
+    return np.log(2) / (thalf_rest * gamma)
+
+
+def fit_daughter(u, y, hl, gamma):
+    """Growth fit with the daughter half-life hl (an entry of
+    daughter_halflives) fixed, plus the shift of A and τ when that half-life
+    is moved to the ends of its 68 % range (its uncertainty)."""
+    fit = fit_box(u, y, "growth", _lam_lab(hl["value_s"], gamma))
+    fit["thalf_d"] = hl
+    fit["dA_th"] = fit["dtau_th"] = 0.0
+    if hl["value_s"] is not None and hl.get("lo_s") is not None and hl.get("hi_s") is not None:
+        ends = []
+        for t in (hl["lo_s"], hl["hi_s"]):
+            try:
+                ends.append(fit_box(u, y, "growth", _lam_lab(t, gamma), start=fit["popt"]))
+            except df.FitError:
+                pass
+        if len(ends) == 2:
+            fit["dA_th"] = abs(ends[1]["A"] - ends[0]["A"]) / 2
+            fit["dtau_th"] = abs(ends[1]["tau"] - ends[0]["tau"]) / 2
+    return fit
 
 
 def _charge(ion):
@@ -174,14 +330,14 @@ def expected_branches(parent_ion, daughter_ions):
 def run(args):
     n_avg = args.time_avg if (args.time_avg and args.time_avg > 1) else 1
     freq, time, power = df.load_data(args)
-    boxes = [("Parent", float(args.parent[0]), float(args.parent[1]), args.parent[2])]
-    for i, d in enumerate(args.daughter, 1):
-        boxes.append((f"D{i}", float(d[0]), float(d[1]), d[2]))
-    boxes = [(n, min(a, b), max(a, b), "" if ion in ("-", "") else ion.strip())
-             for n, a, b, ion in boxes]
+    boxes = [("Parent", float(args.parent[0]), float(args.parent[1]), args.parent[2], None)]
+    for i, (d, th) in enumerate(zip(args.daughter, args.daughter_halflife), 1):
+        boxes.append((f"D{i}", float(d[0]), float(d[1]), d[2], th))
+    boxes = [(n, min(a, b), max(a, b), "" if ion in ("-", "") else ion.strip(), th)
+             for n, a, b, ion, th in boxes]
 
     fits = []
-    for name, f0, f1, ion in boxes:
+    for name, f0, f1, ion, th in boxes:
         t, I, nb = df._window_intensity(freq, power, time, f0, f1, n_avg, args.skip)
         m = np.ones(len(t), bool)
         if args.tmin is not None:
@@ -191,12 +347,29 @@ def run(args):
         t, I = t[m], I[m]
         if len(t) < 4:
             raise df.FitError(f"{name}: only {len(t)} time frames in the fit range")
-        fits.append({"name": name, "f0": f0, "f1": f1, "ion": ion, "t": t, "I": I, "bins": nb})
+        fits.append({"name": name, "f0": f0, "f1": f1, "ion": ion, "t": t, "I": I, "bins": nb,
+                     "th_setting": th})
     t_start = fits[0]["t"][0]
+    hl_notes = []
     for f in fits:
         f["u"] = f["t"] - t_start
-        f["fit"] = fit_box(f["u"], f["I"], "decay" if f["name"] == "Parent" else "growth")
         f["q"] = _charge(f["ion"]) if f["ion"] else None
+        if f["name"] == "Parent":
+            f["fit"] = fit_box(f["u"], f["I"], "decay")
+            continue
+        main, variants, notes = daughter_halflives(f["ion"], f["th_setting"])
+        hl_notes += notes
+        f["fit"] = fit_daughter(f["u"], f["I"], main, args.gamma)
+        f["variants"] = []
+        for v in variants:
+            if v is main:
+                f["variants"].append(f["fit"])
+                continue
+            try:
+                f["variants"].append(fit_daughter(f["u"], f["I"], v, args.gamma))
+            except df.FitError as exc:
+                hl_notes.append(f"{f['name']}: fit with the {_SRC_LABEL[v['source']]} "
+                                f"half-life failed ({exc})")
 
     par = fits[0]
     exp, exp_note = expected_branches(par["ion"], [f["ion"] for f in fits[1:] if f["ion"]])
@@ -205,32 +378,61 @@ def run(args):
     rows = []
     for f in fits:
         r = f["fit"]
-        hl, dhl = r["tau"] * ln2, r["dtau"] * ln2
+        dtau = float(np.hypot(r["dtau"], r.get("dtau_th", 0.0)))
+        hl, dhl = r["tau"] * ln2, dtau * ln2
         row = {"box": f["name"], "ion": f["ion"], "q": f["q"],
-               "window_hz": [f["f0"], f["f1"]], "A": r["A"], "dA": r["dA"], "tau_s": r["tau"],
-               "dtau_s": r["dtau"], "C": r["C"], "dC": r["dC"],
+               "window_hz": [f["f0"], f["f1"]], "A": r["A"],
+               "dA": float(np.hypot(r["dA"], r.get("dA_th", 0.0))), "tau_s": r["tau"],
+               "dtau_s": dtau, "C": r["C"], "dC": r["dC"],
                "halflife_lab_s": hl, "halflife_lab_err_s": dhl,
                "halflife_com_s": hl / g if g else None,
                "halflife_com_err_s": dhl / g if g else None,
                "chi2": r["chi2"], "ndf": r["ndf"], "error_model": r["error_model"]}
         if f is not par:
-            A, dA, Ap, dAp = r["A"], r["dA"], par["fit"]["A"], par["fit"]["dA"]
-            raw = A / Ap if Ap else np.nan
-            draw = abs(raw) * np.hypot(dA / A if A else 0, dAp / Ap if Ap else 0)
-            row["ratio_raw"], row["ratio_raw_err"] = raw, draw
-            if f["q"] and par["q"]:
-                fac = (par["q"] / f["q"]) ** 2
-                row["branch"], row["branch_err"] = raw * fac, draw * fac
-            else:
-                row["branch"] = row["branch_err"] = None
-            # growth rate vs the parent's decay rate
-            dt = r["tau"] - par["fit"]["tau"]
-            st = np.hypot(r["dtau"], par["fit"]["dtau"])
-            row["tau_diff_sigma"] = dt / st if st > 0 else None
+            row.update(_daughter_numbers(r, par, f))
+            th = r["thalf_d"]
+            row["daughter_halflife"] = {"source": th["source"], "rest_s": th["value_s"],
+                                        "lo_s": th["lo_s"], "hi_s": th["hi_s"],
+                                        "text": th["text"]}
+            if "B" in r:
+                row.update(B=r["B"], dB=r["dB"], D0=r["D0"], dD0=r["dD0"])
+            row["dA_from_daughter_halflife"] = r["dA_th"]
+            row["variants"] = []
+            for v in f["variants"]:
+                vv = _daughter_numbers(v, par, f)
+                vv.update(source=v["thalf_d"]["source"], rest_s=v["thalf_d"]["value_s"],
+                          text=v["thalf_d"]["text"], main=v is r,
+                          halflife_lab_s=v["tau"] * ln2,
+                          halflife_lab_err_s=float(np.hypot(v["dtau"], v["dtau_th"])) * ln2,
+                          chi2=v["chi2"], ndf=v["ndf"])
+                row["variants"].append(vv)
             e = exp.get(f["ion"], (None, ""))
             row["expected_pct"], row["expected_how"] = e
         rows.append(row)
+    if hl_notes:
+        exp_note = "  ".join(([exp_note] if exp_note else []) + hl_notes)
     return fits, rows, exp_note
+
+
+def _daughter_numbers(r, par, f):
+    """A/A_P, q²-corrected branch and τ vs the parent for one daughter fit
+    (A's uncertainty includes the part from the daughter half-life)."""
+    out = {}
+    A, Ap, dAp = r["A"], par["fit"]["A"], par["fit"]["dA"]
+    dA = float(np.hypot(r["dA"], r.get("dA_th", 0.0)))
+    raw = A / Ap if Ap else np.nan
+    draw = abs(raw) * np.hypot(dA / A if A else 0, dAp / Ap if Ap else 0)
+    out["ratio_raw"], out["ratio_raw_err"] = raw, draw
+    if f["q"] and par["q"]:
+        fac = (par["q"] / f["q"]) ** 2
+        out["branch"], out["branch_err"] = raw * fac, draw * fac
+    else:
+        out["branch"] = out["branch_err"] = None
+    # growth rate vs the parent's decay rate
+    dt = r["tau"] - par["fit"]["tau"]
+    st = np.hypot(np.hypot(r["dtau"], r.get("dtau_th", 0.0)), par["fit"]["dtau"])
+    out["tau_diff_sigma"] = dt / st if st > 0 else None
+    return out
 
 
 def _pct(x, dx=None):
@@ -253,10 +455,24 @@ def report(rows, gamma):
         if r["box"] != "Parent":
             ts = r.get("tau_diff_sigma")
             print(f"          growth τ vs parent τ: {ts:+.1f} σ" if ts is not None else "")
+            th = r.get("daughter_halflife") or {}
+            print(f"          daughter T½ (rest, fixed): "
+                  f"{th.get('text') or '– (no daughter decay)'} [{_SRC_LABEL[th.get('source', 'none')]}]")
+            if "B" in r:
+                print(f"          B (flat) = {df.format_value(r['B'], r['dB'])}; "
+                      f"D0 (at start, decaying) = {df.format_value(r['D0'], r['dD0'])}")
             ex = r.get("expected_pct")
             print(f"          A/A_P = {_pct(r['ratio_raw'], r['ratio_raw_err'])}; "
                   f"q²-corrected b = {_pct(r['branch'], r['branch_err'])}; "
                   f"expected {f'{ex:.3g} %' if ex is not None else '–'}")
+            if len(r.get("variants", [])) > 1:
+                print("          with each known daughter T½:")
+                for v in r["variants"]:
+                    print(f"            {_SRC_LABEL[v['source']]:<12} {v['text'] or '–':<16} "
+                          f"growth t½ lab {df.format_time(v['halflife_lab_s'], v['halflife_lab_err_s'])}; "
+                          f"A/A_P {_pct(v['ratio_raw'], v['ratio_raw_err'])}; "
+                          f"b {_pct(v['branch'], v['branch_err'])}; "
+                          f"χ²/ndf {v['chi2']:.1f}/{v['ndf']}" + ("  ← plotted" if v["main"] else ""))
     d = [r for r in rows if r["box"] != "Parent"]
     sb = [r["branch"] for r in d if r.get("branch") is not None]
     if sb:
@@ -273,14 +489,14 @@ def plot(args, fits, rows, exp_note):
     nb = len(fits)
     ncol = min(3, nb)
     nrow_top = int(np.ceil(nb / ncol))
-    fig = plt.figure(figsize=(5.2 * ncol + 1, 3.6 * nrow_top + 4.6))
+    fig = plt.figure(figsize=(5.2 * ncol + 1, 3.6 * nrow_top + 5.2))
     try:
         fig.canvas.manager.set_window_title("Branching Fit")
     except AttributeError:
         pass
     gs = GridSpec(nrow_top + 1, 2 * ncol, figure=fig,
                   height_ratios=[1] * nrow_top + [1.25], hspace=0.55, wspace=0.6,
-                  top=0.88, bottom=0.08, left=0.06, right=0.98)
+                  top=0.88, bottom=0.14, left=0.06, right=0.98)
     title = args.title_full or (f"Branching Fit: {fits[0]['ion'] or 'parent'} → " +
                                 ", ".join(f["ion"] or f["name"] for f in fits[1:]))
     fig.suptitle(fmt(title), fontsize=17, y=0.975)
@@ -304,6 +520,10 @@ def plot(args, fits, rows, exp_note):
             txt.append(f"$t_{{1/2}}$ (c.o.m.) = "
                        f"{df.format_time(r['halflife_com_s'], r['halflife_com_err_s'])}")
         txt.append(f"A = {df.format_value(r['A'], r['dA'])}")
+        if f["name"] != "Parent":
+            th = r.get("daughter_halflife") or {}
+            txt.append(f"daughter $t_{{1/2}}$ (fixed) = {th['text']} [{_SRC_LABEL[th['source']]}]"
+                       if th.get("rest_s") else "daughter decay: not included")
         txt.append(f"$\\chi^2$/ndf = {r['chi2']:.1f}/{r['ndf']}")
         if f["name"] != "Parent" and r.get("tau_diff_sigma") is not None:
             txt.append(f"τ vs parent: {r['tau_diff_sigma']:+.1f}σ")
@@ -348,8 +568,15 @@ def plot(args, fits, rows, exp_note):
             ax2.errorbar([x], [100 * r["branch"]], yerr=[100 * r["branch_err"]], fmt="o",
                          color=ACCENT, ms=8, capsize=5, elinewidth=2,
                          label="b (q²-corrected)" if x == 0 else None)
+        alt = [v for v in r.get("variants", []) if not v["main"] and v.get("branch") is not None]
+        for j, v in enumerate(alt):
+            mk = {"atom": "D", "ion": "^", "manual": "v"}.get(v["source"], "x")
+            lab = f"b, {_SRC_LABEL[v['source']]} daughter T½"
+            ax2.errorbar([x + 0.07 + 0.06 * j], [100 * v["branch"]], yerr=[100 * v["branch_err"]],
+                         fmt=mk, mfc="white", color=GREY, ms=6, capsize=3, elinewidth=1,
+                         label=lab if lab not in ax2.get_legend_handles_labels()[1] else None)
         if r.get("expected_pct") is not None:
-            ax2.plot([x + 0.15], [r["expected_pct"]], "s", color=GREY, ms=8,
+            ax2.plot([x + 0.22], [r["expected_pct"]], "s", color=GREY, ms=8,
                      label="Expected (this ion)" if x == 0 else None)
     ax2.set_xticks(xs)
     ax2.set_xticklabels([fmt(r["box"] + ("\n" + r["ion"] if r["ion"] else "")) for r in d],
@@ -367,8 +594,10 @@ def plot(args, fits, rows, exp_note):
     h, l = ax2.get_legend_handles_labels()
     if h:
         ax2.legend(h, l, fontsize=9, loc="best")
-    notes = ["Each box fitted on its own: parent A·e^(−u/τ) + C, daughters C + A·(1 − e^(−u/τ)), "
-             "u = t − t_start. b = (A/q²)/(A_P/q_P²); not forced to add up to 1."]
+    notes = ["Each box fitted on its own: parent A·e^(−u/τ) + C; daughters "
+             "B + D0·e^(−λ_D u) + A·λ_P/(λ_P − λ_D)·(e^(−λ_D u) − e^(−u/τ)) with the daughter's "
+             "own λ_D fixed (rest-frame T½ × γ; its uncertainty is in A and τ), or C + A·(1 − e^(−u/τ)) "
+             "when it does not decay; u = t − t_start. b = (A/q²)/(A_P/q_P²); not forced to add up to 1."]
     if exp_note:
         notes.append(exp_note)
     miss = [r["box"] for r in d if r.get("branch") is None]
@@ -379,19 +608,30 @@ def plot(args, fits, rows, exp_note):
     return fig
 
 
+def _clean(x):
+    if isinstance(x, dict):
+        return {k: _clean(v) for k, v in x.items()}
+    if isinstance(x, list):
+        return [_clean(v) for v in x]
+    if isinstance(x, (float, np.floating)):
+        return float(x) if np.isfinite(x) else None
+    return x
+
+
 def make_record(args, rows):
     return {
         "format": df.FIT_RECORD_FORMAT, "version": df.FIT_RECORD_VERSION, "saved": None,
         "experiment": paths.experiment(), "file": os.path.abspath(args.file),
         "label": args.title_full or "", "mode": "branching",
-        "model": "parent A·exp(-u/τ)+C; daughters C+A·(1-exp(-u/τ)); each fitted on its own",
+        "model": ("parent A·exp(-u/τ)+C; daughters B+D0·exp(-λ_D u)+A·λ_P/(λ_P-λ_D)·"
+                  "(exp(-λ_D u)-exp(-u/τ)), λ_D fixed from the daughter half-life (C+A·(1-exp(-u/τ)) "
+                  "if none); each fitted on its own"),
         "settings": {"tmin_s": args.tmin, "tmax_s": args.tmax, "time_avg": args.time_avg,
-                     "gamma": args.gamma,
+                     "gamma": args.gamma, "daughter_halflife_settings": args.daughter_halflife,
                      "baseline": ({"method": baseline.METHOD, "params": args.baseline_params,
                                    "window_hz": list(args.baseline_window)}
                                   if args.baseline is not None else None)},
-        "boxes": [{k: (None if (isinstance(v, float) and not np.isfinite(v)) else v)
-                   for k, v in r.items()} for r in rows],
+        "boxes": [_clean(r) for r in rows],
     }
 
 

@@ -1506,14 +1506,14 @@ function _brIon(key) {
   var el = document.getElementById('brIon' + _SFX[key]);
   return el ? el.value.trim() : '';
 }
-function brAddDaughter(v, ion) {
+function brAddDaughter(v, ion, th) {
   var key = 'd' + (_brNext++), S = key.toUpperCase();
   _SFX[key] = S;
   _REG_WHAT[key] = 'DAUGHTER box ' + (BR_KEYS.length + 1);
   BR_KEYS.push(key);
   var row = document.createElement('div');
   row.className = 'opt-grp box-row'; row.id = 'brRow' + S;
-  row.title = 'Box around one DAUGHTER line: fitted on its own as C + A·(1 − e^(-t/τ))';
+  row.title = 'Box around one DAUGHTER line: its growth is fitted on its own (with its own decay when T½ is set)';
   row.innerHTML =
     '<span class="br-name"></span>' +
     '<button id="regDrawBtn' + S + '" onclick="startRegionDraw(&#39;' + key + '&#39;)" title="Close this dialog and drag this daughter box on the 2-D plot">Draw</button>' +
@@ -1521,12 +1521,21 @@ function brAddDaughter(v, ion) {
     '<label>–</label><input type="number" id="regT1' + S + '" step="any" style="width:72px;" oninput="regFieldsChanged()">' +
     '<span>f (Hz)</span><input type="number" id="regF0' + S + '" step="any" style="width:104px;" oninput="regFieldsChanged()">' +
     '<label>–</label><input type="number" id="regF1' + S + '" step="any" style="width:104px;" oninput="regFieldsChanged()">' +
-    '<span>Ion</span><input type="text" id="brIon' + S + '" placeholder="e.g. 207Tl81+" style="width:110px;" oninput="saveSession(); _regDrawShape()" title="The daughter ion (with charge): used for the q² correction and the expected branch">' +
+    '<span>Ion</span><input type="text" id="brIon' + S + '" placeholder="e.g. 207Tl81+" style="width:110px;" oninput="brIonChanged(&#39;' + key + '&#39;)" title="The daughter ion (with charge): used for the q² correction, the expected branch and the daughter&#39;s own half-life">' +
     '<button onclick="brSuggest(&#39;' + key + '&#39;)" title="List simulated ions inside this box">Ions ▾</button>' +
+    '<span title="The daughter&#39;s own half-life (rest frame, seconds), fixed in the fit of its growth so its decay is included. Filled in from the ion: the charge-state value of the decay tables when known, otherwise NUBASE2020 for the atom; the fit is also repeated with each known value to compare. Type another value to use it instead; leave empty if the daughter should not decay. Needs γ.">T½ (s)</span>' +
+    '<input type="number" id="brTh' + S + '" step="any" min="0" placeholder="none" style="width:96px;" oninput="brThTyped(&#39;' + key + '&#39;)">' +
+    '<span class="br-th-src" id="brThSrc' + S + '"></span>' +
     '<button onclick="brRemoveDaughter(&#39;' + key + '&#39;)" title="Remove this daughter box">Remove</button>';
   document.getElementById('brDaughters').appendChild(row);
   if (v) _regSetFields(v, key);
   if (ion) document.getElementById('brIon' + S).value = ion;
+  if (th && typeof th === 'object') {
+    document.getElementById('brTh' + S).value = th.value || '';
+    _brThLabel(key, th.src || '', th.tip || '');
+  } else if (ion) {
+    brFillTh(key);
+  }
   _brRename();
   if (v === undefined) saveSession();
   return key;
@@ -1548,7 +1557,12 @@ function _brRename() {
 }
 function _brState() {
   var out = [{key: 'p', v: _regBoxValues('p'), ion: _brIon('p')}];
-  BR_KEYS.forEach(function(k) { out.push({key: k, v: _regBoxValues(k), ion: _brIon(k)}); });
+  BR_KEYS.forEach(function(k) {
+    var S = _SFX[k], src = document.getElementById('brThSrc' + S);
+    out.push({key: k, v: _regBoxValues(k), ion: _brIon(k),
+              th: {value: document.getElementById('brTh' + S).value.trim(),
+                   src: src ? src.dataset.src || '' : '', tip: src ? src.title : ''}});
+  });
   return out;
 }
 function _brRestore(list) {
@@ -1562,11 +1576,61 @@ function _brRestore(list) {
       if (b.v) _regSetFields(b.v, 'p');
       document.getElementById('brIonP').value = b.ion || '';
     } else {
-      brAddDaughter(b.v || null, b.ion || '');
+      brAddDaughter(b.v || null, b.ion || '', b.th);
     }
   });
   if (!BR_KEYS.length) brAddDaughter(null, '');
   _regDrawShape();
+}
+// daughter's own half-life box: filled in from the ion (/known-halflife)
+var _brThTimer = {};
+function brIonChanged(key) {
+  saveSession(); _regDrawShape();
+  if (key === 'p') return;
+  clearTimeout(_brThTimer[key]);
+  _brThTimer[key] = setTimeout(function() { brFillTh(key); }, 600);
+}
+function _brThLabel(key, src, tip) {
+  var el = document.getElementById('brThSrc' + _SFX[key]);
+  if (!el) return;
+  el.dataset.src = src;
+  el.textContent = {ion: 'ion', atom: 'NUBASE atom', stable: 'stable', unknown: 'unknown',
+                    typed: 'typed in', '': ''}[src] || src;
+  el.title = tip || '';
+}
+function brThTyped(key) {
+  var el = document.getElementById('brTh' + _SFX[key]);
+  var auto = el.dataset.auto || '';
+  var tip = document.getElementById('brThSrc' + _SFX[key]).title;
+  if (el.value.trim() === '') _brThLabel(key, '', tip);
+  else if (auto && Math.abs(+el.value - +auto) <= 1e-4 * +auto) _brThLabel(key, el.dataset.autoSrc || '', tip);
+  else _brThLabel(key, 'typed', tip);
+  saveSession();
+}
+async function brFillTh(key) {
+  var ion = _brIon(key), el = document.getElementById('brTh' + _SFX[key]);
+  if (!el) return;
+  if (!ion) { el.value = ''; el.dataset.auto = ''; _brThLabel(key, '', ''); saveSession(); return; }
+  try {
+    var r = await fetch('/known-halflife', {method: 'POST', headers: {'Content-Type': 'application/json'},
+                                            body: JSON.stringify({ion: ion})});
+    var d = await r.json();
+    if (_brIon(key) !== ion) return;                       // ion changed meanwhile
+    if (!r.ok) { el.value = ''; _brThLabel(key, 'unknown', d.error || ''); saveSession(); return; }
+    var line = function(name, k) {
+      return name + ': ' + (k.usable ? (k.stable ? 'stable' : k.text) : '–') + (k.note ? ' (' + k.note + ')' : '');
+    };
+    var tip = line('This ion', d.ion) + '\\n' + line('NUBASE atom', d.atom) +
+              '\\nBoth are fitted to compare; the value in the box is the one plotted.';
+    var use = null, src = 'unknown';
+    if (d.ion.usable && d.ion.value_s) { use = d.ion.value_s; src = 'ion'; }
+    else if (d.atom.usable && d.atom.stable) { src = 'stable'; }
+    else if (d.atom.usable && d.atom.value_s) { use = d.atom.value_s; src = 'atom'; }
+    el.value = use !== null ? (+use.toPrecision(6)).toString() : '';
+    el.dataset.auto = el.value; el.dataset.autoSrc = src;
+    _brThLabel(key, src, tip);
+    saveSession();
+  } catch (e) { _brThLabel(key, 'unknown', e.message); }
 }
 // simulated ions inside one box -> click to use as that box's ion
 async function brSuggest(key) {
@@ -1593,6 +1657,7 @@ async function brSuggest(key) {
         document.getElementById('brIon' + _SFX[key]).value = l.ion;
         list.innerHTML = ''; st.textContent = '';
         _regDrawShape(); saveSession();
+        if (key !== 'p') brFillTh(key);
       };
       list.appendChild(it);
     });
@@ -1611,10 +1676,14 @@ async function runBranchingFit() {
     BR_KEYS.forEach(function(k, i) {
       var w = _boxWindow(k, 'daughter box ' + (i + 1));
       t0 = Math.max(t0, w.tMin); t1 = Math.min(t1, w.tMax);
-      daughters.push({fMin: w.fMin, fMax: w.fMax, ion: _brIon(k)});
+      var th = document.getElementById('brTh' + _SFX[k]).value.trim();
+      if (th !== '' && !(+th > 0)) throw new Error('daughter box ' + (i + 1) + ': T½ must be a number of seconds > 0, or empty');
+      daughters.push({fMin: w.fMin, fMax: w.fMax, ion: _brIon(k), thalf: th});
     });
     if (!(t1 > t0)) throw new Error('the boxes do not all overlap in time');
     var g = document.getElementById('gammaValR').value.trim();
+    if (g === '' && daughters.some(function(d) { return d.thalf !== ''; }))
+      throw new Error('fill in γ: it turns the daughter T½ into the lab frame (or clear the T½ boxes)');
     var payload = {
       tMin: t0, tMax: t1,
       nAvg: Math.max(1, Math.round(+document.getElementById('nAvg').value || 1)),
@@ -3127,7 +3196,7 @@ def branching_pane_html(prefs):
     <div id="brDaughters"></div>
     <div class="opt-grp">
       <button onclick="brAddDaughter()" title="Add a box for another decay channel (draw it around that daughter's line)">+ Add Daughter Box</button>
-      <span class="dbox-note">Each box is fitted on its own (parent: decay; daughters: growth), over the time range where all boxes overlap.</span>
+      <span class="dbox-note">Each box is fitted on its own (parent: decay; daughters: growth, including their own decay when T½ is filled in), over the time range where all boxes overlap.</span>
     </div>
     <div id="brSugList" class="srch-list"></div>
     <div class="opt-grp" style="width:100%;" title="Title of the branching-fit plot. Empty = automatic (parent → daughters)">
@@ -3523,6 +3592,8 @@ def build_page(freq, time, power, title, log_scale=True, n_avg=1, file_path=None
   #decayModal .opt-grp.box-row {{ flex-wrap: nowrap; white-space: nowrap; }}
   #brDaughters {{ display: flex; flex-direction: column; gap: 12px; }}
   #brDaughters:empty {{ display: none; }}
+  #decayModal .br-th-src {{ color: #9ca3af; text-transform: none; font-weight: normal;
+                            letter-spacing: 0; min-width: 78px; font-size: 12px; }}
   #dpaneR .box-row > span:first-child {{ min-width: 122px; }}   /* fields line up across rows */
   #decayModal .sim-dialog {{ overflow-x: auto; }}
   .opt-grp span.dbox-note {{ font-size: 11px; color: #9ca3af; text-transform: none;
@@ -4964,6 +5035,9 @@ def serve(html, state):
                     for d in body["daughters"]:
                         cmd += ["--daughter", repr(float(d["fMin"])), repr(float(d["fMax"])),
                                 _ion(d.get("ion"))]
+                    for d in body["daughters"]:
+                        th = str(d.get("thalf") or "").strip()
+                        cmd += ["--daughter-halflife", repr(float(th)) if th else "-"]
                     if STATE.get("baseline"):
                         blw = STATE["baseline"]["window"]
                         cmd += ["--baseline", json.dumps(STATE["baseline"]["params"]),
@@ -5026,6 +5100,19 @@ def serve(html, state):
                 except ImportError as exc:
                     self._send(400, {"error": f"{exc} (needs pandas, and core/nubase_reader.py + "
                                               f"core/nubase_4.mas20)"})
+                except Exception as exc:
+                    self._send(400, {"error": str(exc)})
+
+            elif self.path == "/known-halflife":
+                # Branching Fit: a daughter's own half-life (atom and ion values)
+                try:
+                    from core import decay_modes
+                    k = decay_modes.known_halflives(str(self._body().get("ion") or ""))
+                    for v in k.values():
+                        v["stable"] = v["value_s"] is not None and not np.isfinite(v["value_s"])
+                        if v["stable"]:
+                            v["value_s"] = None
+                    self._send(200, k)
                 except Exception as exc:
                     self._send(400, {"error": str(exc)})
 

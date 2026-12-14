@@ -959,3 +959,64 @@ def hover_label(name):
     from .physics import build_hover_label
     db = ion_rows([name])
     return build_hover_label(name, db.iloc[0]) if len(db) else name
+
+
+# ===========================================================================
+# Known half-lives of one ion (atom and ion values), e.g. for fitting a
+# daughter's growth with its own decay included
+# ===========================================================================
+
+def known_halflives(ion):
+    """{"atom": {...}, "ion": {...}} for an ion name such as "207Tl80+".
+
+    Each entry has value_s (rest frame, s, or None), lo_s / hi_s (68 % range,
+    None when no uncertainty is given), text, usable (True when it is a value
+    that can be put in a fit, not a limit) and note (why not / caveats).
+    "atom" is NUBASE2020 for the neutral atom; "ion" is the charge-state value
+    of the decay tables (internal conversion scaled to the ion's electrons)."""
+    out = {"atom": {"value_s": None, "lo_s": None, "hi_s": None, "text": "",
+                    "usable": False, "note": ""},
+           "ion": {"value_s": None, "lo_s": None, "hi_s": None, "text": "",
+                   "usable": False, "note": ""}}
+    p = parse_ion(ion)
+    if not p:
+        out["atom"]["note"] = out["ion"]["note"] = f"'{ion}' is not an ion name like 207Tl80+"
+        return out
+    a = out["atom"]
+    hl = half_life(ion)
+    if hl is None:
+        a["note"] = "not in NUBASE2020"
+    elif hl["status"] == "stable":
+        a.update(text="stable", note="stable", usable=True, value_s=float("inf"))
+    elif hl["status"] != "value" or hl["value_s"] is None:
+        a.update(text=hl["text"], note=f"NUBASE2020: {hl['status']}")
+    else:
+        v, e = hl["value_s"], hl.get("err_s")
+        a.update(value_s=v, text=hl["text"],
+                 lo_s=(v - e) if e else None, hi_s=(v + e) if e else None)
+        if hl["relation"] in "<>":
+            a["note"] = f"NUBASE2020 gives only a limit ({hl['text']})"
+        else:
+            a["usable"] = True
+            notes = []
+            if hl["relation"] == "~":
+                notes.append("approximate")
+            if hl.get("systematics"):
+                notes.append("estimate from systematics (#)")
+            if not e:
+                notes.append("no uncertainty given")
+            a["note"] = "; ".join(notes)
+    i = out["ion"]
+    try:
+        t = decay_table(ion)
+    except Exception as exc:          # noqa: BLE001
+        i["note"] = str(exc)
+        return out
+    u = t.get("t_half_ion_unc")
+    if u:
+        i.update(value_s=u["value"], lo_s=u["lo"], hi_s=u["hi"], text=u["text"], usable=True,
+                 note=f"internal conversion scaled to {t['electrons']} electron"
+                      f"{'s' if t['electrons'] != 1 else ''}")
+    else:
+        i["note"] = t.get("t_half_ion_reason") or "the ion's half-life could not be worked out"
+    return out
