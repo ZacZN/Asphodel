@@ -245,7 +245,7 @@ def html_snippet(title):
   border:1px solid #bbb;border-radius:4px;background:#fff;color:#333;cursor:pointer;
   box-shadow:0 1px 3px rgba(0,0,0,.15);font-family:sans-serif}}
 #aslog-btn b{{color:{ACCENT}}}
-#aslog-btn.inbar{{position:static;box-shadow:none;margin-right:8px;font-weight:600;padding:4px 12px}}
+#aslog-btn.inbar{{position:static;z-index:auto;box-shadow:none;margin-right:8px;font-weight:600;padding:4px 12px}}
 #aslog-panel{{position:fixed;left:10px;bottom:44px;z-index:3100;width:min(960px,calc(100vw - 20px));
   height:48vh;background:#fff;border:1px solid #bbb;border-radius:4px;box-shadow:0 4px 16px rgba(0,0,0,.2);
   display:none;flex-direction:column;font-size:12px;color:#222;font-family:sans-serif}}
