@@ -139,7 +139,8 @@ def br_text(b):
 #   split key: how the mode's share is divided between its channels
 _CHANNELS = {
     "IT": [("γ emission", 0, 0, 0, None, "gamma"),
-           ("Internal conversion", 0, 0, 1, "electron", "ic")],
+           ("Internal conversion", 0, 0, 1, "electron", "ic"),
+           ("Pair conversion (e⁺e⁻)", 0, 0, 0, None, "pair")],
     "B-": [("β⁻ (continuum)", 1, 0, 1, None, "cont"),
            ("β⁻ (bound state)", 1, 0, 0, None, "bound")],
     "B+": [("EC", -1, 0, 0, "electron", "ec"),
@@ -333,19 +334,20 @@ def ion_conversion(nuclide, z, electrons):
     for it in used:
         if it["note"]:
             notes.append(f"{it['E']:g} keV: {it['note']}")
-    out = {"ic_ion": None, "ic_atom": None, "rate_ratio": None, "notes": notes,
-           "label": ""}
-    # shares: electron conversion (q+1) vs gamma + pair conversion (charge
-    # unchanged, so counted with gamma emission); rates include pairs
+    out = {"ic_ion": None, "ic_atom": None, "pair_ion": 0.0, "pair_atom": 0.0,
+           "rate_ratio": None, "notes": notes, "label": ""}
+    # shares of the IT decays: gamma, electron conversion (q+1) and pair
+    # conversion (e+e-, charge unchanged); the rates include all three
+    out["pair_atom"] = out["pair_ion"] = 0.0
     if all(it["a_atom"] is not None for it in used):
         den = sum(it["w"] * (1 + it["a_atom"]) for it in used)
+        out["pair_atom"] = sum(it["w"] * it["a_pair"] for it in used) / den
         out["ic_atom"] = sum(it["w"] * (it["a_atom"] - it["a_pair"]) for it in used) / den
         if all(it["a_ion"] is not None for it in used):
             den_i = sum(it["w"] * (1 + it["a_ion"] + it["a_pair"]) for it in used)
             out["ic_ion"] = sum(it["w"] * it["a_ion"] for it in used) / den_i
+            out["pair_ion"] = sum(it["w"] * it["a_pair"] for it in used) / den_i
             out["rate_ratio"] = den_i / den
-    if any(it["a_pair"] > 0 for it in used):
-        notes.append("pair conversion (e⁺e⁻, charge unchanged) counted with γ emission")
     if electrons == 0:
         out["label"] = "bare: no conversion"
     else:
@@ -466,6 +468,8 @@ def decay_table(ion):
             continue
         drows = data.get((p["nuclide"], _DATA_MODE.get(mode, "")), [])
         for label, dz, da, dq, needs, split in chans:
+            if split == "pair" and not ((itc or {}).get("pair_atom") or 0) > 0:
+                continue                       # below 1022 keV: no pair conversion
             zd, ad, qd = z + dz, a + da, q + dq
             # daughter states: from decay_data.csv where the daughter nuclide matches
             states = []
@@ -573,8 +577,8 @@ def _ion_it(nuclide, z, e, by_mode, it_rows):
     if e == 0 and it_rows:
         ic = _f(it_rows[0].get("ic_pct"))
         if ic is not None:
-            return {"ic_ion": 0.0, "ic_atom": ic / 100.0, "rate_ratio": 1.0 - ic / 100.0,
-                    "label": "bare: no conversion", "notes": []}
+            return {"ic_ion": 0.0, "ic_atom": ic / 100.0, "pair_ion": 0.0, "pair_atom": 0.0,
+                    "rate_ratio": 1.0 - ic / 100.0, "label": "bare: no conversion", "notes": []}
     return None
 
 
@@ -591,20 +595,34 @@ def _split(mode, split, e, by_mode, r, shell, itc=None):
     """(share of the mode taken by this channel, as 0..1 or None; text)."""
     if split is None:
         return 1.0, ""
-    if split in ("gamma", "ic"):
-        if e == 0:                          # no electrons: no conversion
-            return (1.0, "bare: no conversion") if split == "gamma" else (0.0, "")
+    if split in ("gamma", "ic", "pair"):
+        pa = (itc or {}).get("pair_atom") or 0.0
+        pi = (itc or {}).get("pair_ion") or 0.0
         ic_atom = itc.get("ic_atom") if itc else None
         if ic_atom is None:
             ic_atom = _f((r or {}).get("ic_pct"))
             ic_atom = ic_atom / 100.0 if ic_atom is not None else None
-        atom_txt = ""
-        if ic_atom is not None:
-            a = ic_atom if split == "ic" else 1.0 - ic_atom
-            atom_txt = f"neutral atom: {_pct(100 * a)}"
-        if itc and itc.get("ic_ion") is not None:
-            s = itc["ic_ion"] if split == "ic" else 1.0 - itc["ic_ion"]
-            return s, f"{_pct(100 * s)} of IT in this ion; {atom_txt}"
+
+        def atom_share():
+            if split == "pair":
+                return pa
+            if ic_atom is None:
+                return None
+            return ic_atom if split == "ic" else 1.0 - ic_atom - pa
+        a = atom_share()
+        atom_txt = f"neutral atom: {_pct(100 * a)}" if a is not None else ""
+        ic_ion = itc.get("ic_ion") if itc else None
+        if e == 0 and ic_ion is None and split != "pair":
+            ic_ion = 0.0
+        if ic_ion is not None:
+            s_ = {"ic": ic_ion, "pair": pi, "gamma": 1.0 - ic_ion - pi}[split]
+            if e == 0 and split == "ic":
+                return 0.0, ""
+            txt = f"{_pct(100 * s_)} of IT in this ion" + ("; bare: no conversion"
+                                                          if e == 0 and split == "gamma" else "")
+            return s_, txt + (f"; {atom_txt}" if atom_txt else "")
+        if split == "pair":
+            return None, "ion value unknown"
         if ic_atom is None:
             return None, "γ / IC split unknown"
         return None, f"ion value unknown (no BrIcc subshell data); {atom_txt}"
