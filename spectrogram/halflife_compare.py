@@ -7,6 +7,12 @@ each with its ±1σ error bar and a shaded ±1σ band, so the overlap is easy to
 Known value: NUBASE2020 (core/nubase_reader.half_life; neutral-atom values,
 # = estimate from systematics, limits drawn as arrows), or a value typed into
 the boxes under the plot, which replaces NUBASE until it is cleared.
+
+Next to the atom's value: the half-life predicted for this ion (its charge
+state), from NUBASE2020 with the internal conversion scaled to the ion's
+electrons (core/decay_modes.py: BrIcc subshell coefficients; uncertainty by
+Monte Carlo, asymmetric 68 % interval).  Always from NUBASE, also when a
+manual known value is typed in.
 """
 import re
 
@@ -21,6 +27,9 @@ PALE = "#fff4ec"
 GRID = "#dddddd"
 KNOWN = "#444444"
 KNOWN_BAND = "#888888"
+ION = "#111111"
+ION_BAND = "#555555"
+XLIM = (-0.5, 2.95)                  # columns: This Fit 0, atom 1, this ion 2
 
 _DISPLAY_UNITS = [("y", nubase_reader.HALF_LIFE_UNITS_S["y"]), ("d", 86400.0), ("h", 3600.0),
                   ("min", 60.0), ("s", 1.0), ("ms", 1e-3), ("µs", 1e-6), ("ns", 1e-9)]
@@ -72,6 +81,29 @@ def nubase_known(ion):
     return k
 
 
+def ion_known(ion):
+    """The half-life predicted for this ion (charge state) as a dict:
+    value_s, lo_s, hi_s (68 % interval), text, note; or {"value_s": None,
+    "note": why} when it cannot be worked out."""
+    try:
+        from core import decay_modes
+        t = decay_modes.decay_table(ion)
+    except Exception as exc:
+        return {"value_s": None, "note": f"ion value not available: {exc}"}
+    u = t.get("t_half_ion_unc")
+    if not u:
+        why = ("no IT branch (so far only internal conversion is scaled to the ion)"
+               if not any(r["mode"] == "IT" for r in t["rows"])
+               else "no conversion data, or no NUBASE half-life with an uncertainty")
+        return {"value_s": None, "q": t["q"], "note": f"No ion value: {why}"}
+    parts = ", ".join(f"{k} {100 * f:.0f} %" for k, f in u["parts"])
+    return {"value_s": u["value"], "lo_s": u["lo"], "hi_s": u["hi"], "q": t["q"],
+            "electrons": t["electrons"], "label": t.get("t_half_ion_note", ""),
+            "note": (f"This ion ({t['q']}+): NUBASE2020 with internal conversion scaled to its "
+                     f"{t['electrons']} electron{'s' if t['electrons'] != 1 else ''} (BrIcc); "
+                     f"68 % interval, Monte Carlo; uncertainty from {parts or 'none'}")}
+
+
 def _describe(known):
     """One line for the notes under the plot."""
     if known["source"] == "manual":
@@ -83,8 +115,9 @@ def _describe(known):
             "charge state can change it)")
 
 
-def draw(ax, fit, known, unit_override=None):
-    """Draw fit {value_s, err_s} and known (see nubase_known) on ax."""
+def draw(ax, fit, known, unit_override=None, ion=None):
+    """Draw fit {value_s, err_s}, known (see nubase_known) and the ion's
+    predicted value (see ion_known; None = left out) on ax."""
     ax.clear()
     v, e = fit["value_s"], fit["err_s"] or 0.0
     kv, ke = known.get("value_s"), known.get("err_s") or 0.0
@@ -98,6 +131,9 @@ def draw(ax, fit, known, unit_override=None):
     extra = known.get("extra")
     if extra:
         ys.append(extra["value_s"])
+    iv = (ion or {}).get("value_s")
+    if iv is not None:
+        ys += [ion["lo_s"], ion["hi_s"]]
     lo, hi = min(ys), max(ys)
     log = lo > 0 and hi / lo > 30
     if log:
@@ -149,11 +185,39 @@ def draw(ax, fit, known, unit_override=None):
                 ha="center", va="center", fontsize=12, color="#777", style="italic",
                 transform=ax.get_xaxis_transform())
 
+    # this ion (charge state): NUBASE scaled for its electrons
+    ion_tick = "This Ion"
+    if ion is not None:
+        ion_tick = f"This Ion ({ion['q']}+)" if ion.get("q") else "This Ion"
+        if iv is not None:
+            lo_i, hi_i = ion["lo_s"], ion["hi_s"]
+            ax.axhspan(Y(lo_i), Y(hi_i), facecolor=ION_BAND, alpha=0.12, lw=0,
+                       label="This Ion 68 %")
+            ax.axhspan(Y(lo_i), Y(hi_i), facecolor="none", edgecolor=ION_BAND,
+                       hatch="\\\\", lw=0, alpha=0.45)
+            ax.axhline(Y(iv), color=ION, lw=1, ls=":", alpha=0.7)
+            ax.errorbar([2], [Y(iv)], yerr=[[Y(iv - lo_i)], [Y(hi_i - iv)]], fmt="D",
+                        color=ION, ms=9, capsize=10, elinewidth=2.5, capthick=2.5, zorder=5)
+            up, dn = hi_i - iv, iv - lo_i
+            if abs(up - dn) <= 0.1 * max(up, dn, 1e-300):
+                txt = _fmt(iv, max(up, dn), unit, scale)
+            else:
+                txt = f"{iv / scale:.4g} +{up / scale:.2g} −{dn / scale:.2g} {unit}"
+            ax.text(2.08, Y(iv), txt, va="center", fontsize=13)
+        else:
+            ax.text(2, 0.5, "No ion value\n(see the note below)",
+                    ha="center", va="center", fontsize=12, color="#777", style="italic",
+                    transform=ax.get_xaxis_transform())
+
     ax.set_ylim(Y(ylim[0]), Y(ylim[1]))
-    ax.set_xlim(-0.5, 1.9)
-    ax.set_xticks([0, 1])
-    ax.set_xticklabels(["This Fit", known_label + (" (Systematics)" if known.get("systematics")
-                                                   else "")], fontsize=14)
+    ax.set_xlim(*XLIM)
+    ticks = [0, 1] + ([2] if ion is not None else [])
+    labels = ["This Fit", known_label + (" Atom" if known_label == "NUBASE2020" else "")
+              + (" (Systematics)" if known.get("systematics") else "")]
+    if ion is not None:
+        labels.append(ion_tick)
+    ax.set_xticks(ticks)
+    ax.set_xticklabels(labels, fontsize=14)
     ax.set_ylabel(f"$t_{{1/2}}$ (c.o.m.) [{unit}]", fontsize=15)
     ax.tick_params(axis="y", labelsize=12)
     ax.grid(axis="y", color=GRID)
@@ -167,7 +231,8 @@ def _limit(ax, x, y, rel, text, ylim, Y, label=None):
     and the allowed side lightly shaded."""
     up = rel == ">"
     lo, hi = (y, Y(ylim[1])) if up else (Y(ylim[0]), y)
-    ax.axhspan(lo, hi, xmin=(x - 0.15 + 0.5) / 2.4, xmax=(x + 0.15 + 0.5) / 2.4,
+    width = XLIM[1] - XLIM[0]
+    ax.axhspan(lo, hi, xmin=(x - 0.15 - XLIM[0]) / width, xmax=(x + 0.15 - XLIM[0]) / width,
                facecolor=KNOWN_BAND, alpha=0.15, lw=0, label=label)
     ax.plot([x - 0.1, x + 0.1], [y, y], color=KNOWN, lw=3, zorder=5)
     ax.annotate("", xy=(x, y), xytext=(0, 55 if up else -55), textcoords="offset points",
@@ -178,7 +243,7 @@ def _limit(ax, x, y, rel, text, ylim, Y, label=None):
 def open_compare_window(record, ion, format_title=None):
     """Open the comparison window for a standard decay fit record."""
     hl = record.get("result", {}).get("half_lives", {}).get("decay", {})
-    fig = plt.figure(figsize=(9, 7.5))
+    fig = plt.figure(figsize=(11, 7.5))
     try:
         fig.canvas.manager.set_window_title(f"Half-Life Comparison · {ion}")
     except AttributeError:
@@ -201,6 +266,7 @@ def open_compare_window(record, ion, format_title=None):
     fit = {"value_s": hl["com_s"], "err_s": hl.get("com_err_s")}
     unit = display_unit(fit["value_s"])
     nub = nubase_known(ion)
+    ion_val = ion_known(ion)
 
     fig.text(0.13, 0.095, "Known $t_{1/2}$ (c.o.m.):", fontsize=13, va="center")
     tb_val = TextBox(fig.add_axes([0.37, 0.07, 0.16, 0.05]), "", initial="")
@@ -231,12 +297,13 @@ def open_compare_window(record, ion, format_title=None):
             "relation": "=", "systematics": False, "extra": None}
         status.set_text(HINT)
         status.set_color("#777")
-        draw(ax, fit, known, unit)
+        draw(ax, fit, known, unit, ion=ion_val)
         ax.set_title(format_title(title) if format_title else title, fontsize=18, pad=34)
-        notes.set_text(_describe(known) if (known["source"] == "manual"
-                                            or known.get("value_s") is not None
-                                            or known.get("extra"))
-                       else known.get("note", ""))
+        first = (_describe(known) if (known["source"] == "manual"
+                                      or known.get("value_s") is not None
+                                      or known.get("extra"))
+                 else known.get("note", ""))
+        notes.set_text(first + "\n" + (ion_val.get("note") or ""))
         fig.canvas.draw_idle()
 
     def use_nubase(_e):
@@ -251,7 +318,10 @@ def open_compare_window(record, ion, format_title=None):
     refresh()
 
     known_txt = (nub.get("text") or nub.get("note") or "none")
+    ion_txt = (f"{ion_val['value_s']:.4g} s (68 %: {ion_val['lo_s']:.4g} – {ion_val['hi_s']:.4g} s)"
+               if ion_val.get("value_s") is not None else ion_val.get("note", "none"))
     print(f"Half-life comparison ({ion}): fit t½ (c.o.m.) = "
-          f"{_fmt(fit['value_s'], fit['err_s'], *unit)}; NUBASE2020: {known_txt}")
+          f"{_fmt(fit['value_s'], fit['err_s'], *unit)}; NUBASE2020: {known_txt}; "
+          f"this ion: {ion_txt}")
     fig.show()
     return fig
