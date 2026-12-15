@@ -1713,6 +1713,11 @@ async function runBranchingFit() {
     });
     if (!(t1 > t0)) throw new Error('the boxes do not all overlap in time');
     var g = document.getElementById('gammaValR').value.trim();
+    if (document.getElementById('brScan').checked) {
+      var ss = +document.getElementById('brScanStep').value, sn = +document.getElementById('brScanN').value;
+      if (!(ss > 0) || !(sn >= 1 && sn <= 50 && sn === Math.round(sn)))
+        throw new Error('box width scan: step must be > 0 Hz and steps 1 – 50');
+    }
     if (g === '' && daughters.some(function(d) { return d.thalf !== ''; }))
       throw new Error('fill in γ: it turns the daughter T½ into the lab frame (or clear the T½ boxes)');
     var payload = {
@@ -1722,6 +1727,9 @@ async function runBranchingFit() {
       parent: {fMin: p.fMin, fMax: p.fMax, ion: _brIon('p')},
       daughters: daughters,
       compareBaseline: document.getElementById('brCompareBl').checked,
+      widthScan: document.getElementById('brScan').checked
+        ? [+document.getElementById('brScanStep').value, Math.round(+document.getElementById('brScanN').value)]
+        : null,
       titleFull: document.getElementById('decayTitleBoxR').value.trim() || null
     };
     var r = await fetch('/run-branching-fit', {method: 'POST', headers: {'Content-Type': 'application/json'},
@@ -3207,6 +3215,9 @@ def branching_pane_html(prefs):
     boxes overlap."""
     g = prefs.get("gammaR", prefs.get("gamma", ""))
     cmp_bl = "checked" if prefs.get("brCompareBl") else ""
+    scan_on = "checked" if prefs.get("brScan") else ""
+    scan_step = prefs.get("brScanStep") or 200
+    scan_n = prefs.get("brScanN") or 6
     return f"""    <div class="sim-body dpane" id="dpaneR" role="tabpanel" aria-labelledby="dtabR" style="display:none;">
     <div class="opt-grp box-row" title="Box around the PARENT peak: fitted on its own as A·e^(-t/τ) + C">
       <span>Parent Box</span>
@@ -3250,6 +3261,18 @@ def branching_pane_html(prefs):
         <input type="checkbox" id="brCompareBl" {cmp_bl} onchange="savePref('brCompareBl', this.checked)">
         <span>Compare With Baseline Subtraction (BrPLS)</span>
       </label>
+    </div>
+    <div class="opt-grp" title="Check that each box holds its whole line: refit while moving each box's outer edge (a daughter's edge away from the parent, the parent's edge away from the daughters) out step by step, one box at a time. Shown in a second window: A and b against the extra width. A rising then flat A means the drawn box cut off part of the line.">
+      <label style="display:flex; align-items:center; gap:6px; cursor:pointer;">
+        <input type="checkbox" id="brScan" {scan_on} onchange="savePref('brScan', this.checked)">
+        <span>Box Width Scan</span>
+      </label>
+      <span>Step (Hz)</span>
+      <input type="number" id="brScanStep" min="1" step="any" value="{scan_step}" style="width:80px;"
+             oninput="savePref('brScanStep', this.value)">
+      <span>Steps</span>
+      <input type="number" id="brScanN" min="1" max="50" step="1" value="{scan_n}" style="width:60px;"
+             oninput="savePref('brScanN', this.value)">
     </div>
     <div class="opt-grp">
       <button onclick="runDecayFit()">Run Branching Fit</button>
@@ -5102,6 +5125,9 @@ def serve(html, state):
                         cmd += ["--baseline-window", repr(lo), repr(hi)]
                     if body.get("gamma") is not None:
                         cmd += ["--gamma", str(float(body["gamma"]))]
+                    if body.get("widthScan"):
+                        ws = body["widthScan"]
+                        cmd += ["--width-scan", repr(float(ws[0])), str(int(ws[1]))]
                     if body.get("titleFull"):
                         cmd += ["--title-full", str(body["titleFull"])]
                     fid   = str(next(_fit_ids))
@@ -5250,7 +5276,7 @@ def serve(html, state):
                                         "parentMin", "parentMax", "bars3d", "fullOpen", "colorscale", "decayRegion",
                                         "heatColorscale", "solidColor",
                                         "logPlot", "residuals", "srchWidth",
-                                        "gammaB", "hideParams", "hideParamsB", "gammaR", "brCompareBl", "regFullTime"):
+                                        "gammaB", "hideParams", "hideParamsB", "gammaR", "brCompareBl", "regFullTime", "brScan", "brScanStep", "brScanN"):
                         raise ValueError(f"unknown pref key: {pref_key!r}")
                     with _PREFS_LOCK:
                         prefs = read_prefs()

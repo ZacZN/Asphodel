@@ -81,6 +81,10 @@ def parse_args(argv=None):
                    help="the daughter's own half-life (rest frame, s), one per --daughter in "
                         "the same order: a number, 'auto' (ion value if known, else NUBASE "
                         "atom) or '-' (the daughter does not decay). Default: auto")
+    p.add_argument("--width-scan", type=float, nargs=2, default=None, metavar=("STEP_HZ", "N"),
+                   help="also refit while widening each box's outer edge (the edge away from "
+                        "the other boxes) by 1..N × STEP_HZ, one box at a time; plotted in a "
+                        "second window (A and b against the extra width)")
     p.add_argument("--tmin", type=float, default=None)
     p.add_argument("--tmax", type=float, default=None)
     p.add_argument("--time-avg", type=int, default=None)
@@ -99,6 +103,11 @@ def parse_args(argv=None):
     if len(dh) > len(a.daughter):
         sys.exit("Error: more --daughter-halflife than --daughter.")
     a.daughter_halflife = list(dh) + ["auto"] * (len(a.daughter) - len(dh))
+    if a.width_scan is not None:
+        step, n = a.width_scan
+        if not step > 0 or not (1 <= n <= 50) or n != int(n):
+            sys.exit("Error: --width-scan needs STEP_HZ > 0 and N = 1 … 50.")
+        a.width_scan = (float(step), int(n))
     a.baseline_params = None
     if a.baseline is not None:
         if a.baseline_window is None:
@@ -409,6 +418,8 @@ def run(args):
                                 f"half-life failed ({exc})")
 
     bg = compare_backgrounds(args, fits, integrate, time) if args.compare_params else []
+    if args.width_scan:
+        fits[0]["scan"] = width_scan(args, fits, integrate, freq, power)
 
     par = fits[0]
     exp, exp_note = expected_branches(par["ion"], [f["ion"] for f in fits[1:] if f["ion"]])
@@ -453,6 +464,124 @@ def run(args):
     if hl_notes:
         exp_note = "  ".join(([exp_note] if exp_note else []) + hl_notes)
     return fits, rows, exp_note
+
+
+def width_scan(args, fits, integrate, freq, power):
+    """Refit each box with its outer edge moved out by k × step (k = 0 … N),
+    the other boxes as they are.  Outer edge: for a daughter the edge away
+    from the parent; for the parent the edge away from the daughters (both
+    edges if there are daughters on both sides).  Daughters keep their main
+    half-life (no refits at T½ ± σ).  Returns {"step", "n", "boxes": [{name,
+    ion, edges, extra_hz, A, dA, branch: {Dk: (values, errors)}, overlap_hz}]}."""
+    step, n = args.width_scan
+    par = fits[0]
+    pc = (par["f0"] + par["f1"]) / 2
+    dsides = {np.sign((f["f0"] + f["f1"]) / 2 - pc) for f in fits[1:]}
+    fmin, fmax = float(np.min(freq)), float(np.max(freq))
+    t0 = par["t"][0]
+    out = {"step": step, "n": n, "boxes": []}
+    for i, f in enumerate(fits):
+        if f is par:
+            edges = ("lo", "hi") if len(dsides) > 1 else (("lo",) if 1 in dsides else ("hi",))
+        else:
+            edges = ("hi",) if (f["f0"] + f["f1"]) / 2 > pc else ("lo",)
+        others = [(g["f0"], g["f1"]) for g in fits if g is not f]
+        item = {"name": f["name"], "ion": f["ion"], "edges": list(edges), "extra_hz": [],
+                "A": [], "dA": [], "branch": {g["name"]: ([], []) for g in fits[1:]},
+                "overlap_hz": None, "notes": []}
+        for k in range(n + 1):
+            e = k * step
+            f0 = f["f0"] - (e if "lo" in edges else 0)
+            f1 = f["f1"] + (e if "hi" in edges else 0)
+            if f0 < fmin or f1 > fmax:
+                item["notes"].append(f"stopped at +{(k - 1) * step:g} Hz: end of the file's "
+                                     "frequency range")
+                break
+            if item["overlap_hz"] is None and any(f0 < b1 and f1 > b0 for b0, b1 in others):
+                item["overlap_hz"] = e
+            try:
+                if k == 0:
+                    fit = f["fit"]
+                else:
+                    t, I, _ = integrate(freq, power, f["name"], f0, f1)
+                    u = t - t0
+                    fit = (fit_box(u, I, "decay") if f is par else
+                           fit_box(u, I, "growth", f["fit"]["lam_d"]))
+                    fit.setdefault("dA_th", 0.0)
+                    fit.setdefault("dtau_th", 0.0)
+            except df.FitError as exc:
+                item["notes"].append(f"+{e:g} Hz: {exc}")
+                continue
+            item["extra_hz"].append(e)
+            item["A"].append(fit["A"])
+            item["dA"].append(float(np.hypot(fit["dA"], fit.get("dA_th", 0.0))))
+            pfit = fit if f is par else par["fit"]
+            for g in fits[1:]:
+                gfit = fit if g is f else g["fit"]
+                num = _daughter_numbers(gfit, {"fit": pfit, "q": par["q"]}, g)
+                key = "branch" if num["branch"] is not None else "ratio_raw"
+                item["branch"][g["name"]][0].append(num[key])
+                item["branch"][g["name"]][1].append(num[key + "_err"])
+        out["boxes"].append(item)
+    return out
+
+
+def plot_width_scan(args, fits, scan):
+    """Second window: A and b against the extra width of each box."""
+    fmt = df.format_title_mathtext
+    nb = len(scan["boxes"])
+    fig, axs = plt.subplots(2, nb, figsize=(4.6 * nb + 1, 7.6), squeeze=False)
+    try:
+        fig.canvas.manager.set_window_title("Box Width Scan")
+    except AttributeError:
+        pass
+    fig.subplots_adjust(top=0.86, bottom=0.14, left=0.08, right=0.98, hspace=0.45, wspace=0.35)
+    fig.suptitle("Box Width Scan: each box widened on its own (outer edge)", fontsize=15, y=0.97)
+    q_ok = bool(fits[0]["q"]) and all(f["q"] for f in fits[1:])
+    for j, b in enumerate(scan["boxes"]):
+        col = PARENT_C if b["name"] == "Parent" else ACCENT
+        x = np.array(b["extra_hz"])
+        A, dA = np.array(b["A"]), np.array(b["dA"])
+        a0 = A[0] if len(A) else np.nan
+        ax = axs[0][j]
+        ax.errorbar(x, 100 * A / a0, yerr=100 * dA / abs(a0), fmt="o-", color=col, ms=5,
+                    capsize=3, lw=1.2)
+        ax.axhline(100, color="#bbbbbb", lw=1)
+        edge = {"lo": "lower", "hi": "upper"}
+        ax.set_title(fmt(f"{b['name']}" + (f": {b['ion']}" if b["ion"] else "")) +
+                     f"\n({' and '.join(edge[e] for e in b['edges'])} edge moved)",
+                     fontsize=11, color=col)
+        ax.set_xlabel("Extra width (Hz)")
+        ax.set_ylabel("A / A(drawn box) (%)")
+        ax.grid(color="#dddddd")
+        ax2 = axs[1][j]
+        own = [(dn, ve) for dn, ve in b["branch"].items()
+               if b["name"] == "Parent" or dn == b["name"]]
+        for k, (dn, (v, e)) in enumerate(own):
+            if not v:
+                continue
+            ax2.errorbar(x[:len(v)], 100 * np.array(v), yerr=100 * np.array(e), fmt="s-",
+                         ms=5, capsize=3, lw=1.2, color=ACCENT if k == 0 else GREY,
+                         label=dn)
+        ax2.set_xlabel("Extra width (Hz)")
+        ax2.set_ylabel(("b (q²-corrected)" if q_ok else "A/A_P (raw)") + " (%)")
+        ax2.grid(color="#dddddd")
+        if len(own) > 1:
+            ax2.legend(fontsize=8, loc="best")
+        for a in (ax, ax2):
+            if b["overlap_hz"] is not None:
+                a.axvline(b["overlap_hz"], color="#d62728", lw=1, ls="--")
+        if b["overlap_hz"] is not None:
+            ax.text(b["overlap_hz"], ax.get_ylim()[1], " overlaps\n another box",
+                    color="#d62728", fontsize=8, va="top")
+    notes = ["Each box is widened on its own, the others as drawn: a daughter on the side away "
+             "from the parent, the parent on the side away from the daughters. A rising then "
+             "flat A means the drawn box cut off part of the line; the flat level is the full "
+             "line. Daughters keep their half-life as in the main fit."]
+    for b in scan["boxes"]:
+        notes += [f"{b['name']}: {n}" for n in b["notes"]]
+    fig.text(0.08, 0.015, "  ".join(notes), fontsize=8.5, color="#555", wrap=True)
+    return fig
 
 
 BG_LABEL = {"raw": "no baseline subtraction", "bl": "BrPLS baseline, B free",
@@ -751,7 +880,7 @@ def plot(args, fits, rows, exp_note):
 def _clean(x):
     if isinstance(x, dict):
         return {k: _clean(v) for k, v in x.items()}
-    if isinstance(x, list):
+    if isinstance(x, (list, tuple)):
         return [_clean(v) for v in x]
     if isinstance(x, (float, np.floating)):
         return float(x) if np.isfinite(x) else None
@@ -789,8 +918,26 @@ def main():
         sys.exit(1)
     report(rows, args.gamma)
     fig = plot(args, fits, rows, exp_note)
-    df.add_save_button(fig, make_record(args, rows))
+    rec = make_record(args, rows)
+    if fits[0].get("scan"):
+        report_width_scan(fits[0]["scan"])
+        rec["width_scan"] = _clean(fits[0]["scan"])
+        plot_width_scan(args, fits, fits[0]["scan"])
+    df.add_save_button(fig, rec)
     df.show_window()
+
+
+def report_width_scan(scan):
+    print(f"\nBox width scan (outer edge, steps of {scan['step']:g} Hz):")
+    for b in scan["boxes"]:
+        print(f"  {b['name']} ({' + '.join(b['edges'])} edge):")
+        for k, e in enumerate(b["extra_hz"]):
+            bs = "; ".join(f"{dn} {_pct(v[k], er[k])}" for dn, (v, er) in b["branch"].items()
+                           if k < len(v))
+            ov = "  (overlaps another box)" if b["overlap_hz"] is not None and e >= b["overlap_hz"] else ""
+            print(f"    +{e:>7g} Hz: A = {df.format_value(b['A'][k], b['dA'][k])}; {bs}{ov}")
+        for n in b["notes"]:
+            print(f"    {n}")
 
 
 if __name__ == "__main__":
