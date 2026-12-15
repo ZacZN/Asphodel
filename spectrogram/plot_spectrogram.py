@@ -1329,7 +1329,31 @@ function _regClipped(v) {
 // outline of the fit region(s) on the heatmap (orange; the Bateman mother box
 // blue, both labelled); parts cut off by the view are drawn dashed along the
 // plot border
+// "Frequency only" boxes: every box's time range = the time shown (sliders)
+function _regFullTime() {
+  var el = document.getElementById('regFullTime');
+  return !!(el && el.checked);
+}
+function _regAllKeys() { return ['s', 'm', 'b', 'p'].concat(BR_KEYS); }
+function _regFollowTime() {
+  var on = _regFullTime();
+  var T0 = document.getElementById('tMin'), T1 = document.getElementById('tMax');
+  _regAllKeys().forEach(function(k) {
+    var a = _d('regT0', k), b = _d('regT1', k);
+    if (!a || !b) return;
+    if (on && T0 && T1) { a.value = (+T0.value).toFixed(3); b.value = (+T1.value).toFixed(3); }
+    var off = k === 's' && !_regIsBox('s');
+    a.disabled = b.disabled = on || off;
+    a.title = b.title = on ? 'Set by the time sliders (Frequency Only boxes)' : '';
+  });
+}
+function setRegFullTime(on) {
+  savePref('regFullTime', !!on);
+  _regDrawShape();
+  saveSession();
+}
 function _regDrawShape() {
+  _regFollowTime();
   if (typeof _heatReady !== 'undefined' && _heatReady) {
     var shapes = [];
     _regShownBoxes().forEach(function(b) {
@@ -1433,14 +1457,17 @@ function startRegionDraw(key) {
   if (_regTarget === 's') { _d('regBox', 's').checked = true; setRegionMode(); }
   modalClose('decayModal');
   _regDrawing = true;
-  Plotly.relayout('heatPlot', {dragmode: 'zoom'});
+  var ft = _regFullTime();
+  Plotly.relayout('heatPlot', {dragmode: 'zoom', 'xaxis.fixedrange': ft});
   var ban = document.getElementById('regBanner');
-  ban.textContent = 'Drag a box on the 2-D plot to set ' + _REG_WHAT[_regTarget] + ' · Esc to cancel';
+  ban.textContent = (ft ? 'Drag up or down on the 2-D plot to set the frequency range of '
+                        : 'Drag a box on the 2-D plot to set ') + _REG_WHAT[_regTarget] + ' · Esc to cancel';
   ban.style.display = 'block';
   document.getElementById('heatDiv').classList.add('drawing');
 }
 function _regStopDrawing() {
   _regDrawing = false;
+  Plotly.relayout('heatPlot', {'xaxis.fixedrange': false});
   document.getElementById('regBanner').style.display = 'none';
   document.getElementById('heatDiv').classList.remove('drawing');
 }
@@ -1456,6 +1483,10 @@ function _regOnRelayout(ev) {
   if (!hasX && !hasY) return;              // not a zoom on the heatmap axes
   var gd = document.getElementById('heatPlot');
   var xr = hasX ? [ev['xaxis.range[0]'], ev['xaxis.range[1]']] : gd._fullLayout.xaxis.range.slice();
+  if (_regFullTime()) {
+    if (!hasY) return;
+    xr = [+document.getElementById('tMin').value, +document.getElementById('tMax').value];
+  }
   var yr = hasY ? [ev['yaxis.range[0]'], ev['yaxis.range[1]']] : gd._fullLayout.yaxis.range.slice();
   _regStopDrawing();
   _regSetFields([Math.min(xr[0], xr[1]), Math.max(xr[0], xr[1]),
@@ -3391,6 +3422,7 @@ def build_page(freq, time, power, title, log_scale=True, n_avg=1, file_path=None
                                 if isinstance(_rbm, list) and len(_rbm) == 4 else None)
     _decay_pane_b = decay_pane_html("b", _prefs, True)
     _decay_pane_r = branching_pane_html(_prefs)
+    _full_t = "checked" if _prefs.get("regFullTime") else ""
     if _decay_tab in ("b", "r"):   # open on another tab: swap which pane starts hidden
         _decay_pane_s = _decay_pane_s.replace('role="tabpanel" aria-labelledby="dtabS">',
                                               'role="tabpanel" aria-labelledby="dtabS" style="display:none;">', 1)
@@ -3590,6 +3622,9 @@ def build_page(freq, time, power, title, log_scale=True, n_avg=1, file_path=None
   .opt-grp span.decay-status {{ font-size: 11px; margin-left: 4px; text-transform: none;
                                 letter-spacing: normal; font-weight: 400; }}
   .dtab-bar {{ display: flex; gap: 2px; padding: 10px 16px 0; border-bottom: 1px solid #374151; }}
+  .dtab-opt {{ margin-left: auto; align-self: center; display: flex; align-items: center; gap: 6px;
+               color: #f97316; font-size: 12px; font-weight: 600; text-transform: uppercase;
+               letter-spacing: .06em; cursor: pointer; padding-bottom: 4px; white-space: nowrap; }}
   .dtab {{ background: none; border: 1px solid transparent; border-bottom: none;
            border-radius: 6px 6px 0 0; color: #9ca3af; font-size: 12px; font-weight: 600;
            text-transform: uppercase; letter-spacing: .06em; padding: 6px 14px;
@@ -3725,6 +3760,10 @@ def build_page(freq, time, power, title, log_scale=True, n_avg=1, file_path=None
               title="Bateman two-member chain A→B→C (optionally parent + daughter together)">Bateman Fit</button>
       <button id="dtabR" class="dtab" role="tab" aria-controls="dpaneR" onclick="decayTab('r')"
               title="Parent decay and the growth of each daughter line, every box fitted on its own: checks the branching ratios">Branching Fit</button>
+      <label class="dtab-opt" title="Boxes are drawn in frequency only: every box (all three tabs) covers the whole time range shown in the plot, and follows the time sliders when they move.">
+        <input type="checkbox" id="regFullTime" {_full_t} onchange="setRegFullTime(this.checked)">
+        <span>Boxes: Frequency Only (Full Time Shown)</span>
+      </label>
     </div>
 {_decay_pane_s}
 {_decay_pane_b}
@@ -5211,7 +5250,7 @@ def serve(html, state):
                                         "parentMin", "parentMax", "bars3d", "fullOpen", "colorscale", "decayRegion",
                                         "heatColorscale", "solidColor",
                                         "logPlot", "residuals", "srchWidth",
-                                        "gammaB", "hideParams", "hideParamsB", "gammaR", "brCompareBl"):
+                                        "gammaB", "hideParams", "hideParamsB", "gammaR", "brCompareBl", "regFullTime"):
                         raise ValueError(f"unknown pref key: {pref_key!r}")
                     with _PREFS_LOCK:
                         prefs = read_prefs()
