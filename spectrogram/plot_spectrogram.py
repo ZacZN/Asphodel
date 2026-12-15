@@ -1690,6 +1690,7 @@ async function runBranchingFit() {
       gamma: g !== '' ? +g : null,
       parent: {fMin: p.fMin, fMax: p.fMax, ion: _brIon('p')},
       daughters: daughters,
+      compareBaseline: document.getElementById('brCompareBl').checked,
       titleFull: document.getElementById('decayTitleBoxR').value.trim() || null
     };
     var r = await fetch('/run-branching-fit', {method: 'POST', headers: {'Content-Type': 'application/json'},
@@ -3174,6 +3175,7 @@ def branching_pane_html(prefs):
     its own (spectrogram/branching_fit.py) over the time range where all the
     boxes overlap."""
     g = prefs.get("gammaR", prefs.get("gamma", ""))
+    cmp_bl = "checked" if prefs.get("brCompareBl") else ""
     return f"""    <div class="sim-body dpane" id="dpaneR" role="tabpanel" aria-labelledby="dtabR" style="display:none;">
     <div class="opt-grp box-row" title="Box around the PARENT peak: fitted on its own as A·e^(-t/τ) + C">
       <span>Parent Box</span>
@@ -3211,6 +3213,12 @@ def branching_pane_html(prefs):
       <input type="number" id="gammaValR" min="0" step="0.01" placeholder="γ"
              title="Lorentz factor γ (optional: c.o.m. half-lives)" style="width:64px;" value="{g}"
              oninput="savePref('gammaR', this.value)">
+    </div>
+    <div class="opt-grp" title="Sanity check: also fit every box with the other background treatment, without and with the BrPLS baseline subtracted (Baseline… settings, over the loaded frequency range); after subtraction both with the daughters' flat background B free and fixed at 0. Shown as grey points next to the main fit; numbers in Output. The main fit follows the page: subtracted if Baseline is on.">
+      <label style="display:flex; align-items:center; gap:6px; cursor:pointer;">
+        <input type="checkbox" id="brCompareBl" {cmp_bl} onchange="savePref('brCompareBl', this.checked)">
+        <span>Compare With Baseline Subtraction (BrPLS)</span>
+      </label>
     </div>
     <div class="opt-grp">
       <button onclick="runDecayFit()">Run Branching Fit</button>
@@ -5042,6 +5050,17 @@ def serve(html, state):
                         blw = STATE["baseline"]["window"]
                         cmd += ["--baseline", json.dumps(STATE["baseline"]["params"]),
                                 "--baseline-window", repr(float(blw[0])), repr(float(blw[1]))]
+                    if body.get("compareBaseline"):
+                        # the other background treatment too (BrPLS with the saved
+                        # settings, over the loaded frequency range)
+                        bp = baseline_prefs()
+                        bp.pop("on", None)
+                        cmd += ["--compare-baseline", json.dumps(bp)]
+                    if body.get("compareBaseline") and not STATE.get("baseline"):
+                        la, ff = STATE.get("load_args") or {}, STATE["file_freq"]
+                        lo = float(ff.min()) if la.get("fmin") is None else float(la["fmin"])
+                        hi = float(ff.max()) if la.get("fmax") is None else float(la["fmax"])
+                        cmd += ["--baseline-window", repr(lo), repr(hi)]
                     if body.get("gamma") is not None:
                         cmd += ["--gamma", str(float(body["gamma"]))]
                     if body.get("titleFull"):
@@ -5192,7 +5211,7 @@ def serve(html, state):
                                         "parentMin", "parentMax", "bars3d", "fullOpen", "colorscale", "decayRegion",
                                         "heatColorscale", "solidColor",
                                         "logPlot", "residuals", "srchWidth",
-                                        "gammaB", "hideParams", "hideParamsB", "gammaR"):
+                                        "gammaB", "hideParams", "hideParamsB", "gammaR", "brCompareBl"):
                         raise ValueError(f"unknown pref key: {pref_key!r}")
                     with _PREFS_LOCK:
                         prefs = read_prefs()

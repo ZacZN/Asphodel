@@ -88,6 +88,11 @@ def parse_args(argv=None):
     p.add_argument("--title-full", type=str, default=None)
     p.add_argument("--baseline", type=str, default=None)
     p.add_argument("--baseline-window", type=float, nargs=2, default=None)
+    p.add_argument("--compare-baseline", type=str, default=None, metavar="JSON",
+                   help="BrPLS parameters: also fit with the other background treatment "
+                        "(with and without baseline subtraction; after subtraction both with "
+                        "the daughters' flat background B free and fixed at 0), shown next "
+                        "to the main fit.  Needs --baseline-window")
     a = p.parse_args(argv)
     a.skip = [0, 0]
     dh = a.daughter_halflife or []
@@ -99,6 +104,12 @@ def parse_args(argv=None):
         if a.baseline_window is None:
             sys.exit("Error: --baseline needs --baseline-window FMIN FMAX.")
         a.baseline_params = baseline.parse_params(json.loads(a.baseline))
+    a.compare_params = None
+    if a.compare_baseline is not None:
+        if a.baseline_window is None:
+            sys.exit("Error: --compare-baseline needs --baseline-window FMIN FMAX.")
+        a.compare_params = (a.baseline_params if a.baseline_params is not None
+                            else baseline.parse_params(json.loads(a.compare_baseline)))
     return a
 
 
@@ -138,33 +149,51 @@ def growth_model(lam_d):
     return model
 
 
-def fit_box(u, y, kind, lam_d=0.0, start=None):
+def fit_box(u, y, kind, lam_d=0.0, start=None, fix_b=False):
     """Two-pass fit (unweighted, then weighted with σ = a·f + b from the
     residuals, as decay_fit.py).  Several starting τ; lowest χ² kept.
     kind "decay" (parent) or "growth" (daughter; lam_d = its own decay
-    constant in the lab, 0 for none).  start: one set of starting values
-    instead of the grid (used for the refits at T½ ± σ).
-    Returns dict A, tau, C or B/D0 (+ errors), chi2, ndf, sigma, model, popt,
+    constant in the lab, 0 for none).  fix_b: daughter's flat background
+    fixed at 0 (after baseline subtraction).  start: one set of starting
+    values instead of the grid (used for the refits at T½ ± σ).
+    Returns dict A, tau, C, B, D0 (+ errors), chi2, ndf, sigma, model, popt,
     error_model."""
-    four = kind == "growth" and bool(lam_d)
-    model = _decay if kind == "decay" else growth_model(lam_d)
-    npar = 4 if four else 3
     span = max(u[-1] - u[0], 1e-9)
     n = len(u)
-    if n < npar + 1:
-        raise df.FitError(f"only {n} time points in the fit range")
     k = max(1, n // 10)
     y0, y1 = float(np.mean(y[:k])), float(np.mean(y[-k:]))
+    taus = (span / 10, span / 3, span, 3 * span)
+    inf = np.inf
     if kind == "decay":
-        starts = [[max(y0 - y1, 1e-30), tau, y1] for tau in (span / 10, span / 3, span, 3 * span)]
-        bounds = ([0, 1e-9, -np.inf], [np.inf, np.inf, np.inf])
-    elif four:
-        starts = [[y1 - y0, tau, f * y0, (1 - f) * y0]
-                  for tau in (span / 10, span / 3, span, 3 * span) for f in (0.0, 0.5, 0.9)]
-        bounds = ([-np.inf, 1e-9, -np.inf, 0], [np.inf, np.inf, np.inf, np.inf])
+        names, model = ["A", "tau", "C"], _decay
+        starts = [[max(y0 - y1, 1e-30), t, y1] for t in taus]
+        bounds = ([0, 1e-9, -inf], [inf, inf, inf])
+    elif lam_d and not fix_b:
+        names, model = ["A", "tau", "B", "D0"], growth_model(lam_d)
+        starts = [[y1 - y0, t, f * y0, (1 - f) * y0] for t in taus for f in (0.0, 0.5, 0.9)]
+        bounds = ([-inf, 1e-9, -inf, 0], [inf, inf, inf, inf])
+    elif lam_d:
+        full = growth_model(lam_d)
+        names = ["A", "tau", "D0"]
+
+        def model(u, A, tau, D0):
+            return full(u, A, tau, 0.0, D0)
+        starts = [[y1 - y0, t, max(y0, 0)] for t in taus]
+        bounds = ([-inf, 1e-9, 0], [inf, inf, inf])
+    elif not fix_b:
+        names, model = ["A", "tau", "C"], _growth
+        starts = [[y1 - y0, t, y0] for t in taus]
+        bounds = ([-inf, 1e-9, -inf], [inf, inf, inf])
     else:
-        starts = [[y1 - y0, tau, y0] for tau in (span / 10, span / 3, span, 3 * span)]
-        bounds = ([-np.inf, 1e-9, -np.inf], [np.inf, np.inf, np.inf])
+        names = ["A", "tau"]
+
+        def model(u, A, tau):
+            return _growth(u, A, tau, 0.0)
+        starts = [[y1 - y0, t] for t in taus]
+        bounds = ([-inf, 1e-9], [inf, inf])
+    npar = len(names)
+    if n < npar + 1:
+        raise df.FitError(f"only {n} time points in the fit range")
     if start is not None:
         starts = [np.clip(start, [b + 1e-12 if np.isfinite(b) else b for b in bounds[0]],
                           bounds[1])]
@@ -180,17 +209,20 @@ def fit_box(u, y, kind, lam_d=0.0, start=None):
         chi2 = float(np.sum(((y - model(u, *p2)) / sigma) ** 2))
         if best is None or chi2 < best["chi2"]:
             perr = np.sqrt(np.clip(np.diag(cov), 0, None))
-            best = {"A": p2[0], "tau": p2[1], "dA": perr[0], "dtau": perr[1],
-                    "chi2": chi2, "ndf": n - npar, "sigma": sigma,
-                    "model": model, "popt": p2, "lam_d": lam_d,
+            best = {"chi2": chi2, "ndf": n - npar, "sigma": sigma, "model": model,
+                    "popt": p2, "lam_d": lam_d, "fix_b": fix_b,
                     "error_model": f"σ = {ea:.3g}·I + {eb:.3g}" if ekind == "linear"
                                    else f"σ = {eb:.3g} (constant)"}
-            if four:
-                best.update(B=p2[2], dB=perr[2], D0=p2[3], dD0=perr[3],
-                            C=p2[2] + p2[3], dC=float(np.sqrt(max(cov[2, 2] + cov[3, 3]
-                                                                  + 2 * cov[2, 3], 0))))
-            else:
-                best.update(C=p2[2], dC=perr[2])
+            for i, nm in enumerate(names):
+                best[nm], best["d" + nm] = p2[i], perr[i]
+            if kind == "growth":
+                if "B" in names:                         # B + D0 together = C
+                    best["C"] = p2[2] + p2[3]
+                    best["dC"] = float(np.sqrt(max(cov[2, 2] + cov[3, 3] + 2 * cov[2, 3], 0)))
+                elif "D0" in names:                      # B fixed at 0
+                    best.update(B=0.0, dB=0.0, C=best["D0"], dC=best["dD0"])
+                elif "C" not in names:                   # flat model, C fixed at 0
+                    best.update(C=0.0, dC=0.0)
     if best is None:
         raise df.FitError(f"the {kind} fit did not converge")
     return best
@@ -271,18 +303,19 @@ def _lam_lab(thalf_rest, gamma):
     return np.log(2) / (thalf_rest * gamma)
 
 
-def fit_daughter(u, y, hl, gamma):
+def fit_daughter(u, y, hl, gamma, fix_b=False):
     """Growth fit with the daughter half-life hl (an entry of
     daughter_halflives) fixed, plus the shift of A and τ when that half-life
     is moved to the ends of its 68 % range (its uncertainty)."""
-    fit = fit_box(u, y, "growth", _lam_lab(hl["value_s"], gamma))
+    fit = fit_box(u, y, "growth", _lam_lab(hl["value_s"], gamma), fix_b=fix_b)
     fit["thalf_d"] = hl
     fit["dA_th"] = fit["dtau_th"] = 0.0
     if hl["value_s"] is not None and hl.get("lo_s") is not None and hl.get("hi_s") is not None:
         ends = []
         for t in (hl["lo_s"], hl["hi_s"]):
             try:
-                ends.append(fit_box(u, y, "growth", _lam_lab(t, gamma), start=fit["popt"]))
+                ends.append(fit_box(u, y, "growth", _lam_lab(t, gamma), start=fit["popt"],
+                                    fix_b=fix_b))
             except df.FitError:
                 pass
         if len(ends) == 2:
@@ -336,8 +369,7 @@ def run(args):
     boxes = [(n, min(a, b), max(a, b), "" if ion in ("-", "") else ion.strip(), th)
              for n, a, b, ion, th in boxes]
 
-    fits = []
-    for name, f0, f1, ion, th in boxes:
+    def integrate(freq, power, name, f0, f1):
         t, I, nb = df._window_intensity(freq, power, time, f0, f1, n_avg, args.skip)
         m = np.ones(len(t), bool)
         if args.tmin is not None:
@@ -347,6 +379,11 @@ def run(args):
         t, I = t[m], I[m]
         if len(t) < 4:
             raise df.FitError(f"{name}: only {len(t)} time frames in the fit range")
+        return t, I, nb
+
+    fits = []
+    for name, f0, f1, ion, th in boxes:
+        t, I, nb = integrate(freq, power, name, f0, f1)
         fits.append({"name": name, "f0": f0, "f1": f1, "ion": ion, "t": t, "I": I, "bins": nb,
                      "th_setting": th})
     t_start = fits[0]["t"][0]
@@ -370,6 +407,8 @@ def run(args):
             except df.FitError as exc:
                 hl_notes.append(f"{f['name']}: fit with the {_SRC_LABEL[v['source']]} "
                                 f"half-life failed ({exc})")
+
+    bg = compare_backgrounds(args, fits, integrate, time) if args.compare_params else []
 
     par = fits[0]
     exp, exp_note = expected_branches(par["ion"], [f["ion"] for f in fits[1:] if f["ion"]])
@@ -408,10 +447,69 @@ def run(args):
                 row["variants"].append(vv)
             e = exp.get(f["ion"], (None, ""))
             row["expected_pct"], row["expected_how"] = e
+        if bg:
+            row["backgrounds"] = [b["rows"][len(rows)] for b in bg]
         rows.append(row)
     if hl_notes:
         exp_note = "  ".join(([exp_note] if exp_note else []) + hl_notes)
     return fits, rows, exp_note
+
+
+BG_LABEL = {"raw": "no baseline subtraction", "bl": "BrPLS baseline, B free",
+            "bl0": "BrPLS baseline, B = 0"}
+BG_MARK = {"raw": "o", "bl": "s", "bl0": "P"}
+
+
+def compare_backgrounds(args, fits, integrate, time):
+    """The same boxes fitted with each background treatment: without baseline
+    subtraction, and with the BrPLS baseline (page settings, over the page's
+    window) with the daughters' flat background B free and fixed at 0.  The
+    main fit is one of these (subtracted with B free if the page has Baseline
+    on, else raw); every treatment is returned, main included, each with one
+    summary row per box (daughters with the main daughter half-life)."""
+    ln2 = np.log(2)
+    raw_f, _t, raw_p = df.load(args.file)
+    lo, hi = args.baseline_window
+    bl_f, bl_p = df.slice_freq(raw_f, raw_p, lo, hi)
+    bl_p = baseline.remove_cached(args.file, bl_f, bl_p, (lo, hi), args.compare_params)
+    main_key = "bl" if args.baseline is not None else "raw"
+    out = []
+    for key, (fr, pw, fix_b) in (("raw", (raw_f, raw_p, False)), ("bl", (bl_f, bl_p, False)),
+                                 ("bl0", (bl_f, bl_p, True))):
+        item = {"key": key, "label": BG_LABEL[key], "main": key == main_key, "rows": []}
+        try:
+            data = []
+            for f in fits:
+                if key == main_key:
+                    data.append({"fit": f["fit"]} | {k: f[k] for k in ("t", "u", "I")})
+                    continue
+                t, I, _ = integrate(fr, pw, f["name"], f["f0"], f["f1"])
+                u = t - fits[0]["t"][0]
+                fit = (fit_box(u, I, "decay") if f["name"] == "Parent" else
+                       fit_daughter(u, I, f["fit"]["thalf_d"], args.gamma, fix_b=fix_b))
+                data.append({"fit": fit, "t": t, "u": u, "I": I})
+        except df.FitError as exc:
+            item["error"] = str(exc)
+            item["rows"] = [{"key": key, "label": BG_LABEL[key], "main": item["main"],
+                             "error": str(exc)} for _ in fits]
+            out.append(item)
+            continue
+        par = {"fit": data[0]["fit"], "q": fits[0]["q"]}
+        for f, d in zip(fits, data):
+            r = d["fit"]
+            dtau = float(np.hypot(r["dtau"], r.get("dtau_th", 0.0)))
+            row = {"key": key, "label": BG_LABEL[key], "main": item["main"],
+                   "A": r["A"], "dA": float(np.hypot(r["dA"], r.get("dA_th", 0.0))),
+                   "C": r["C"], "dC": r["dC"],
+                   "halflife_lab_s": r["tau"] * ln2, "halflife_lab_err_s": dtau * ln2,
+                   "chi2": r["chi2"], "ndf": r["ndf"], "I0": float(d["I"][0])}
+            if "B" in r:
+                row.update(B=r["B"], dB=r["dB"], D0=r["D0"], dD0=r["dD0"])
+            if f["name"] != "Parent":
+                row.update(_daughter_numbers(r, par, f))
+            item["rows"].append(row)
+        out.append(item)
+    return out
 
 
 def _daughter_numbers(r, par, f):
@@ -473,6 +571,27 @@ def report(rows, gamma):
                           f"A/A_P {_pct(v['ratio_raw'], v['ratio_raw_err'])}; "
                           f"b {_pct(v['branch'], v['branch_err'])}; "
                           f"χ²/ndf {v['chi2']:.1f}/{v['ndf']}" + ("  ← plotted" if v["main"] else ""))
+        if r.get("backgrounds"):
+            print("          with each background treatment:")
+            for b in r["backgrounds"]:
+                if b.get("error"):
+                    print(f"            {b['label']:<26} fit failed: {b['error']}")
+                    continue
+                bits = [f"t½ lab {df.format_time(b['halflife_lab_s'], b['halflife_lab_err_s'])}",
+                        f"A = {df.format_value(b['A'], b['dA'])}"]
+                if "B" in b:
+                    bits.append(f"B = {df.format_value(b['B'], b['dB'])}" if b["dB"] else "B = 0")
+                    bits.append(f"D0 = {df.format_value(b['D0'], b['dD0'])}")
+                else:
+                    bits.append(f"C = {df.format_value(b['C'], b['dC'])}" if b["dC"] else "C = 0")
+                if r["box"] != "Parent":
+                    bits += [f"A/A_P {_pct(b['ratio_raw'], b['ratio_raw_err'])}",
+                             f"b {_pct(b['branch'], b['branch_err'])}",
+                             f"τ vs parent {b['tau_diff_sigma']:+.1f}σ"
+                             if b.get("tau_diff_sigma") is not None else ""]
+                bits.append(f"χ²/ndf {b['chi2']:.1f}/{b['ndf']}")
+                print(f"            {b['label']:<26} " + "; ".join(x for x in bits if x)
+                      + ("  ← plotted" if b["main"] else ""))
     d = [r for r in rows if r["box"] != "Parent"]
     sb = [r["branch"] for r in d if r.get("branch") is not None]
     if sb:
@@ -547,6 +666,14 @@ def plot(args, fits, rows, exp_note):
         c = PARENT_C if r["box"] == "Parent" else ACCENT
         ax1.errorbar([x], [v], yerr=[e], fmt="o" if r["box"] == "Parent" else "s", color=c,
                      ms=8, capsize=6, elinewidth=2)
+        alt = [b for b in r.get("backgrounds", []) if not b["main"] and not b.get("error")]
+        for j, b in enumerate(alt):
+            k = (g if g else 1.0) * scale
+            lab = b["label"]
+            ax1.errorbar([x + 0.12 + 0.1 * j], [b["halflife_lab_s"] / k],
+                         yerr=[b["halflife_lab_err_s"] / k], fmt=BG_MARK[b["key"]], mfc="white",
+                         color=GREY, ms=6, capsize=3, elinewidth=1,
+                         label=lab if lab not in ax1.get_legend_handles_labels()[1] else None)
     ax1.set_xticks(xs)
     ax1.set_xticklabels([fmt(r["box"] + ("\n" + r["ion"] if r["ion"] else "")) for r in rows],
                         fontsize=9)
@@ -575,6 +702,14 @@ def plot(args, fits, rows, exp_note):
             ax2.errorbar([x + 0.07 + 0.06 * j], [100 * v["branch"]], yerr=[100 * v["branch_err"]],
                          fmt=mk, mfc="white", color=GREY, ms=6, capsize=3, elinewidth=1,
                          label=lab if lab not in ax2.get_legend_handles_labels()[1] else None)
+        balt = [b for b in r.get("backgrounds", []) if not b["main"] and not b.get("error")
+                and b.get("branch") is not None]
+        for j, b in enumerate(balt):
+            lab = f"b, {b['label']}"
+            ax2.errorbar([x - 0.32 + 0.07 * j], [100 * b["branch"]], yerr=[100 * b["branch_err"]],
+                         fmt=BG_MARK[b["key"]], mfc="white", color=GREY, ms=6, capsize=3,
+                         elinewidth=1,
+                         label=lab if lab not in ax2.get_legend_handles_labels()[1] else None)
         if r.get("expected_pct") is not None:
             ax2.plot([x + 0.22], [r["expected_pct"]], "s", color=GREY, ms=8,
                      label="Expected (this ion)" if x == 0 else None)
@@ -582,7 +717,7 @@ def plot(args, fits, rows, exp_note):
     ax2.set_xticklabels([fmt(r["box"] + ("\n" + r["ion"] if r["ion"] else "")) for r in d],
                         fontsize=9)
     ax2.set_ylabel("Branch (%)")
-    ax2.set_xlim(-0.6, len(d) - 0.4)
+    ax2.set_xlim(-0.7, len(d) - 0.4)
     ax2.axhline(0, color="#bbbbbb", lw=1)
     ax2.grid(axis="y", color="#dddddd")
     sb = [r["branch"] for r in d if r.get("branch") is not None]
@@ -598,6 +733,11 @@ def plot(args, fits, rows, exp_note):
              "B + D0·e^(−λ_D u) + A·λ_P/(λ_P − λ_D)·(e^(−λ_D u) − e^(−u/τ)) with the daughter's "
              "own λ_D fixed (rest-frame T½ × γ; its uncertainty is in A and τ), or C + A·(1 − e^(−u/τ)) "
              "when it does not decay; u = t − t_start. b = (A/q²)/(A_P/q_P²); not forced to add up to 1."]
+    if rows and rows[0].get("backgrounds"):
+        mk = next(b["label"] for b in rows[0]["backgrounds"] if b["main"])
+        notes.append(f"Filled points / curves: {mk}. Grey hollow points: the same fits with the "
+                     "other background treatments (BrPLS with the page's settings over the "
+                     "loaded frequency range; daughter half-life as plotted). Numbers in Output.")
     if exp_note:
         notes.append(exp_note)
     miss = [r["box"] for r in d if r.get("branch") is None]
@@ -628,6 +768,9 @@ def make_record(args, rows):
                   "if none); each fitted on its own"),
         "settings": {"tmin_s": args.tmin, "tmax_s": args.tmax, "time_avg": args.time_avg,
                      "gamma": args.gamma, "daughter_halflife_settings": args.daughter_halflife,
+                     "compare_baseline": ({"method": baseline.METHOD, "params": args.compare_params,
+                                           "window_hz": list(args.baseline_window)}
+                                          if args.compare_params else None),
                      "baseline": ({"method": baseline.METHOD, "params": args.baseline_params,
                                    "window_hz": list(args.baseline_window)}
                                   if args.baseline is not None else None)},
