@@ -140,6 +140,7 @@ def br_text(b):
 _CHANNELS = {
     "IT": [("γ emission", 0, 0, 0, None, "gamma"),
            ("Internal conversion", 0, 0, 1, "electron", "ic"),
+           ("Internal conversion ×2", 0, 0, 2, "electron", "ic2"),
            ("Pair conversion (e⁺e⁻)", 0, 0, 0, None, "pair")],
     "B-": [("β⁻ (continuum)", 1, 0, 1, None, "cont"),
            ("β⁻ (bound state)", 1, 0, 0, None, "bound")],
@@ -272,6 +273,189 @@ def _shells(text):
     return out
 
 
+def _dedupe(rows):
+    """Rows of one parent without repeats (the same transition from two data sets)."""
+    seen, out = set(), []
+    for r in rows:
+        k = ((r.get("step") or "isomer").strip(), (r.get("from_keV") or "").strip(),
+             (r.get("transition_keV") or "").strip())
+        if k in seen:
+            continue
+        seen.add(k)
+        out.append(r)
+    return out
+
+
+def _alphas(r, z, electrons):
+    """(alpha_atom, alpha_ion, alpha_pair) of one transition row for an ion
+    with `electrons` electrons (None = the neutral atom: alpha_ion is then the
+    atom's electron conversion).  alpha_ion None when unknown."""
+    e_g = _f(r.get("transition_keV"))
+    sh = _shells(r.get("shells"))
+    a_atom = _f(r.get("alpha_total"))
+    if a_atom is None:
+        a_atom = _f(r.get("cc_ensdf"))
+    if a_atom is None and sh:
+        a_atom = sum(sh.values())
+    a_pair = 0.0
+    if e_g is not None and e_g > 1022.0 and sh and a_atom is not None:
+        a_pair = max(0.0, a_atom - sum(sh.values()))
+    if electrons is None:
+        return a_atom, (None if a_atom is None else a_atom - a_pair), a_pair
+    if electrons == 0:
+        return a_atom, 0.0, a_pair
+    if not sh or e_g is None:
+        return a_atom, None, a_pair
+    a_ion, k = 0.0, 0
+    for name, n, cap in occupancy(electrons):
+        k += n
+        b = _ion_binding_kev(z, k)
+        if b is not None and e_g <= b:
+            continue
+        a_ion += sh.get(name, 0.0) * n / cap
+    return a_atom, a_ion, a_pair
+
+
+def cascade_charges(nuclide, z, electrons):
+    """Follow the isomer's decay down its gamma cascade (core/icc_subshells.csv,
+    step "isomer" then "cascade") and count the conversions: each one takes
+    an electron from the ion, which is assumed to settle into the ground
+    configuration of the ion with one electron fewer before the next
+    transition (atomic relaxation, fs, is much faster than the nuclear levels,
+    ps and longer); Auger emission is not included.  At each level the
+    transitions share the decays as RI·(1 + α + α_pair) for the electrons the
+    ion has at that point.
+
+    Returns None without cascade rows (old data file), else {"ion": {...},
+    "atom": {...}, "steps", "notes"} with, per case, the shares of the IT
+    decays: gamma (no conversion anywhere, isomeric step a gamma), pair (no
+    electron conversion, isomeric step pair conversion), ic1 (exactly one
+    electron converted, so the daughter is q+1), ic2 (two or more), and
+    cascade_ic (the part of ic1 + ic2 from conversion below the isomer).
+    "atom" uses the neutral-atom coefficients with no limit on electrons."""
+    rows = _dedupe(_icc_data().get(nuclide, []))
+    if not any((r.get("step") or "").strip() == "cascade" for r in rows) and \
+            not any((r.get("from_keV") or "").strip() for r in rows):
+        return None
+    iso = [r for r in rows if (r.get("step") or "isomer").strip() != "cascade"]
+    if not iso:
+        return None
+    top = _f(iso[0].get("from_keV"))
+    by_level = {}
+    for r in rows:
+        lv = _f(r.get("from_keV"))
+        if lv is not None:
+            by_level.setdefault(round(lv, 1), []).append(r)
+    notes = []
+
+    def level_rows(e):
+        if e is None:
+            return []
+        for k, v in by_level.items():
+            if abs(k - e) <= max(1.0, 0.001 * e):
+                return v
+        return []
+
+    def run(n_e):
+        """{(electrons removed, isomeric step kind, any cascade conversion): p}."""
+        memo = {}
+
+        def walk(level_e, n, depth):
+            key = (round(level_e, 1) if level_e is not None else None, n)
+            if key in memo:
+                return memo[key]
+            trs = level_rows(level_e) if depth else iso
+            if not trs or depth > 40:
+                memo[key] = {0: 1.0}
+                return memo[key]
+            ws = []
+            for r in trs:
+                a_atom, a_ion, a_pair = _alphas(r, z, n)
+                if a_ion is None:
+                    a_ion = 0.0
+                    notes.append(f"{r.get('transition_keV')} keV (cascade): no subshell "
+                                 f"coefficients, taken as not converting")
+                w = _f(r.get("gamma_ri"))
+                if w is None and _f(r.get("gamma_ti")) is not None and a_atom is not None:
+                    w = _f(r.get("gamma_ti")) / (1.0 + a_atom)
+                if w is None:
+                    w = 1.0 if len(trs) == 1 else 0.0
+                ws.append((r, w * (1 + a_ion + a_pair), a_ion, a_pair))
+            tot = sum(x[1] for x in ws)
+            out = {}
+            if tot <= 0:
+                memo[key] = {0: 1.0}
+                return memo[key]
+            for r, w, a_ion, a_pair in ws:
+                if w <= 0:
+                    continue
+                p = w / tot
+                to = _f(r.get("to_keV"))
+                # conversion: one electron fewer from here on
+                p_c = a_ion / (1 + a_ion + a_pair)
+                for removed, pc in (((1, p_c), (0, 1 - p_c))):
+                    if pc <= 0:
+                        continue
+                    n2 = (n - removed) if n is not None else None
+                    sub = walk(to, n2, depth + 1) if to is not None else {0: 1.0}
+                    for k, q in sub.items():
+                        out[k + removed] = out.get(k + removed, 0.0) + p * pc * q
+            memo[key] = out
+            return out
+
+        # isomeric step split by kind, then the cascade below
+        res = {"gamma": 0.0, "pair": 0.0, "ic1": 0.0, "ic2": 0.0, "cascade_ic": 0.0}
+        ws = []
+        for r in iso:
+            a_atom, a_ion, a_pair = _alphas(r, z, n_e)
+            if a_ion is None:
+                return None
+            w = _f(r.get("gamma_ri"))
+            if w is None and _f(r.get("gamma_ti")) is not None and a_atom is not None:
+                w = _f(r.get("gamma_ti")) / (1.0 + a_atom)
+            if w is None:
+                w = 1.0 if len(iso) == 1 else 0.0
+            ws.append((r, w * (1 + a_ion + a_pair), a_ion, a_pair))
+        tot = sum(x[1] for x in ws)
+        if tot <= 0:
+            return None
+        for r, w, a_ion, a_pair in ws:
+            p = w / tot
+            to = _f(r.get("to_keV"))
+            d = 1 + a_ion + a_pair
+            for kind, pk, removed in (("gamma", 1 / d, 0), ("pair", a_pair / d, 0),
+                                      ("ic", a_ion / d, 1)):
+                if pk <= 0:
+                    continue
+                n2 = None if n_e is None else n_e - removed
+                below = walk(to, n2, 1) if to is not None else {0: 1.0}
+                for k, q in below.items():
+                    tot_k = k + removed
+                    share = p * pk * q
+                    if tot_k == 0:
+                        res[kind if kind != "ic" else "gamma"] += share
+                    elif tot_k == 1:
+                        res["ic1"] += share
+                    else:
+                        res["ic2"] += share
+                    if k > 0:
+                        res["cascade_ic"] += share
+        return res
+
+    ion = run(electrons)
+    atom = run(None)
+    if ion is None:
+        return None
+    steps = sorted({round(_f(r.get("from_keV")) or 0, 1) for r in rows if _f(r.get("from_keV"))},
+                   reverse=True)
+    if len(steps) > 1:
+        notes.append("conversion followed down the γ cascade (levels "
+                     + ", ".join(f"{x:g}" for x in steps) + " keV): each conversion removes an "
+                     "electron; the ion relaxes to its ground configuration between transitions; "
+                     "no Auger emission")
+    return {"ion": ion, "atom": atom, "steps": steps, "notes": list(dict.fromkeys(notes))}
+
+
 def ion_conversion(nuclide, z, electrons):
     """Internal conversion of the isomeric transition(s) of `nuclide` in an
     ion with `electrons` bound electrons.
@@ -286,7 +470,9 @@ def ion_conversion(nuclide, z, electrons):
     Returns None when there are no transition data, else a dict:
     ic_ion, ic_atom (shares 0..1), rate_ratio (or None if not known),
     label, notes."""
-    rows = _icc_data().get(nuclide)
+    rows = [r for r in _icc_data().get(nuclide, [])
+            if (r.get("step") or "isomer").strip() != "cascade"]
+    rows = _dedupe(rows)
     if not rows:
         return None
     notes, items = [], []
@@ -358,6 +544,13 @@ def ion_conversion(nuclide, z, electrons):
             out["ic_ion"] = sum(it["w"] * it["a_ion"] for it in used) / den_i
             out["pair_ion"] = sum(it["w"] * it["a_pair"] for it in used) / den_i
             out["rate_ratio"] = den_i / den
+    try:
+        out["cascade"] = cascade_charges(nuclide, z, electrons)
+    except Exception as exc:                 # never lose the table over this
+        out["cascade"] = None
+        notes.append(f"cascade not followed: {exc}")
+    if out["cascade"]:
+        notes += out["cascade"]["notes"]
     if electrons == 0:
         out["label"] = "bare: no conversion"
     else:
@@ -496,6 +689,9 @@ def decay_table(ion):
         for label, dz, da, dq, needs, split in chans:
             if split == "pair" and not ((itc or {}).get("pair_atom") or 0) > 0:
                 continue                       # below 1022 keV: no pair conversion
+            if split == "ic2" and not ((((itc or {}).get("cascade") or {}).get("ion") or {})
+                                       .get("ic2") or 0) > 1e-6:
+                continue                       # needs two conversions (2+ electrons)
             zd, ad, qd = z + dz, a + da, q + dq
             # daughter states: from decay_data.csv where the daughter nuclide matches
             states = []
@@ -521,8 +717,10 @@ def decay_table(ion):
                     note = ("needs an empty bound orbit: "
                             + ("K shell (bare)" if e == 0 else "K shell (one vacancy)" if e == 1
                                else "L or higher shells (K shell full)"))
-                if split == "ic" and e > 0:
+                if split in ("ic", "ic2") and e > 0:
                     note = f"{shell}: fewer electrons than the neutral atom, so less conversion"
+                    if (itc or {}).get("cascade"):
+                        note += "; includes conversion in the γ cascade below the isomer"
                 if split == "ec" and e > 0:
                     note = f"{shell}: EC rate differs from the neutral atom"
                 prob = None
@@ -835,6 +1033,27 @@ def _split(mode, split, e, by_mode, r, shell, itc=None):
     """(share of the mode taken by this channel, as 0..1 or None; text)."""
     if split is None:
         return 1.0, ""
+    if split in ("gamma", "ic", "pair", "ic2") and (itc or {}).get("cascade"):
+        c = itc["cascade"]
+        ion, atom = c["ion"], c["atom"]
+        key = {"gamma": "gamma", "pair": "pair", "ic": "ic1", "ic2": "ic2"}[split]
+        s_ = ion[key]
+        if e == 0 and split in ("ic", "ic2"):
+            return 0.0, ""
+        parts = [f"{_pct(100 * s_)} of IT in this ion"]
+        if split in ("ic", "ic2") and ion["cascade_ic"] > 0:
+            # the part of this channel that converted below the isomer
+            parts.append("γ cascade included")
+        if e == 0 and split == "gamma":
+            parts.append("bare: no conversion")
+        if split == "gamma":
+            parts.append(f"neutral atom: {_pct(100 * atom['gamma'])} without any conversion")
+        elif split == "pair":
+            parts.append(f"neutral atom: {_pct(100 * atom['pair'])}")
+        elif split == "ic":
+            parts.append(f"neutral atom: {_pct(100 * (atom['ic1'] + atom['ic2']))} "
+                         "with a conversion somewhere in the cascade")
+        return s_, "; ".join(parts)
     if split in ("gamma", "ic", "pair"):
         pa = (itc or {}).get("pair_atom") or 0.0
         pi = (itc or {}).get("pair_ion") or 0.0

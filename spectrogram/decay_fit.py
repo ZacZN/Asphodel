@@ -204,6 +204,11 @@ def parse_args():
         help="Decay mode: fit without constant background floor."
     )
     parser.add_argument(
+        "--growth", action="store_true",
+        help="Fit a growth C + A·(1 − e^(-(t − t₀)/τ)) (t₀ = start of the fit) instead of a "
+             "decay; also gives the initial growth rate A/τ, which stays well measured when "
+             "τ is much longer than the data.")
+    parser.add_argument(
         "--bateman", action="store_true",
         help="Fit Bateman two-member chain instead of simple decay."
     )
@@ -319,9 +324,69 @@ def model_no_offset(t, A, tau):
     return A * np.exp(-t / tau)
 
 
+def fit_growth(time, intensity, with_offset=True, sigma=None):
+    """Growth C + A·(1 − e^(-(t − t₀)/τ)), t₀ = time[0] (C = 0 without offset).
+
+    Fitted as C + S·τ·(1 − e^(-u/τ)), u = t − t₀, with S = A/τ the initial
+    growth rate: that stays well defined (→ C + S·u) when τ is much longer
+    than the data, where A and τ alone are not.  Several starting τ; lowest
+    χ² kept.  Returns popt [A, τ(, C)], perr, model(t, *popt), info dict
+    {"growth": {"S", "dS", "t0", "tau_at_limit"}}."""
+    _w = dict(sigma=sigma, absolute_sigma=True) if sigma is not None else {}
+    t0 = float(time[0])
+    u = time - t0
+    span = max(float(u[-1]), 1e-9)
+    tau_max = 1e4 * span
+
+    def g(u, S, tau, C=0.0):
+        x = -u / tau
+        return C + S * tau * (-np.expm1(x))
+    k = max(1, len(u) // 10)
+    y0, y1 = float(np.mean(intensity[:k])), float(np.mean(intensity[-k:]))
+    best = None
+    for tau0 in (span / 10, span / 3, span, 5 * span, 100 * span):
+        S0 = (y1 - y0) / max(tau0 * (1 - np.exp(-span / tau0)), 1e-30)
+        try:
+            if with_offset:
+                p, c = curve_fit(lambda u, S, tau, C: g(u, S, tau, C), u, intensity,
+                                 p0=[S0, tau0, y0],
+                                 bounds=([-np.inf, 1e-9, -np.inf], [np.inf, tau_max, np.inf]),
+                                 maxfev=20_000, **_w)
+            else:
+                p, c = curve_fit(lambda u, S, tau: g(u, S, tau), u, intensity,
+                                 p0=[S0, tau0], bounds=([-np.inf, 1e-9], [np.inf, tau_max]),
+                                 maxfev=20_000, **_w)
+        except (RuntimeError, ValueError):
+            continue
+        r = intensity - g(u, *p)
+        chi2 = float(np.sum((r / sigma) ** 2)) if sigma is not None else float(np.sum(r ** 2))
+        if best is None or chi2 < best[0]:
+            best = (chi2, p, c)
+    if best is None:
+        raise FitError("Curve fit failed: the growth fit did not converge")
+    _, p, c = best
+    perr_s = np.sqrt(np.clip(np.diag(c), 0, None))
+    S, tau = p[0], p[1]
+    dS, dtau = perr_s[0], perr_s[1]
+    A = S * tau
+    # dA² = (τ dS)² + (S dτ)² + 2 S τ cov(S, τ)
+    dA = float(np.sqrt(max((tau * dS) ** 2 + (S * dtau) ** 2 + 2 * S * tau * c[0, 1], 0.0)))
+    popt = np.array([A, tau] + ([p[2]] if with_offset else []))
+    perr = np.array([dA, dtau] + ([perr_s[2]] if with_offset else []))
+
+    def model(t, A, tau, C=0.0):
+        return C + A * (-np.expm1(-(t - t0) / tau))
+    info = {"growth": {"S": float(S), "dS": float(dS), "t0": t0,
+                       "tau_at_limit": bool(tau >= 0.99 * tau_max)}}
+    return popt, perr, model, info
+
+
 # ---------------------------------------------------------------------------
 # Fitting
 # ---------------------------------------------------------------------------
+
+GROWTH = False          # --growth: single-window fits are growths (set by main)
+
 
 class FitError(RuntimeError):
     """A fit did not converge or could not be started (message for the user)."""
@@ -367,6 +432,9 @@ def fit_decay(time, intensity, with_offset=True, bateman=False,
     Raises FitError if curve_fit fails.
     """
     _w = dict(sigma=sigma, absolute_sigma=True) if sigma is not None else {}
+
+    if GROWTH and not bateman:
+        return fit_growth(time, intensity, with_offset, sigma)
 
     if not bateman:
         # ---- Simple exponential decay ----
@@ -569,10 +637,31 @@ def _label_suffix(label):
 # ---------------------------------------------------------------------------
 
 def make_equation_text_decay(popt, perr, with_offset, half_life, half_life_err, gamma=None,
-                             coeffs=True):
-    """Text of the fit box. coeffs=False: half-lives only (no equation, A, τ, C)."""
+                             coeffs=True, growth=None):
+    """Text of the fit box. coeffs=False: half-lives only (no equation, A, τ, C).
+    growth: the "growth" info of fit_growth (growth fit)."""
     A, tau   = popt[0], popt[1]
     dA, dtau = perr[0], perr[1]
+    if growth:
+        lines = [(r"$I(t) = C + A\,(1 - e^{-(t - t_0)/\tau})$" if with_offset
+                  else r"$I(t) = A\,(1 - e^{-(t - t_0)/\tau})$"),
+                 f"$A$   = {format_value(A, dA)}",
+                 f"$\\tau$ = {format_time(tau, dtau)}"]
+        if with_offset:
+            lines.append(f"$C$   = {format_value(popt[2], perr[2])}")
+        lines.append(f"$t_0$ = {format_time(growth['t0'])}")
+        lines.append("")
+        if not coeffs:
+            lines = []
+        lines.append(f"growth rate $A/\\tau$ = {format_value(growth['S'], growth['dS'])} /s")
+        if growth.get("tau_at_limit"):
+            lines.append(r"$\tau$ not determined (much longer than the data)")
+            return "\n".join(lines)
+        lines.append(f"$t_{{1/2}}$ growth (lab)   = {format_time(half_life, half_life_err)}")
+        if gamma is not None:
+            lines.append(f"$t_{{1/2}}$ growth (c.o.m.) = "
+                         f"{format_time(half_life / gamma, half_life_err / gamma)}")
+        return "\n".join(lines)
     lines = [
         r"$I(t) = A \cdot e^{-t/\tau}$" + ("$ + C$" if with_offset else ""),
         f"$A$   = {format_value(A, dA)}",
@@ -635,7 +724,7 @@ def _box_extent(artist, renderer):
 
 
 def place_boxes(fig, ax, xy_sets, fixed=(), legend_kw=None, locs=None, log=False,
-                max_iter=8, pad_px=6, min_fontsize=10, prefer=None):
+                max_iter=8, pad_px=6, min_fontsize=10, prefer=None, room="above"):
     """Wrapper: if the legend can't be placed clear of everything with at most
     `max_iter` headroom steps, retry with a smaller legend font.
 
@@ -645,7 +734,8 @@ def place_boxes(fig, ax, xy_sets, fixed=(), legend_kw=None, locs=None, log=False
     the top-left."""
     fig.canvas.draw()          # one full draw; later steps reuse its layout
     if legend_kw is None:
-        return _place_boxes_once(fig, ax, xy_sets, fixed, None, log, max_iter, pad_px, prefer)
+        return _place_boxes_once(fig, ax, xy_sets, fixed, None, log, max_iter, pad_px, prefer,
+                                 room)
     y0 = ax.get_ylim()
     fs0 = legend_kw.get("fontsize", 18)
     for fs in sorted({fs0, max(min_fontsize, fs0 - 3), max(min_fontsize, fs0 - 6)}, reverse=True):
@@ -653,7 +743,7 @@ def place_boxes(fig, ax, xy_sets, fixed=(), legend_kw=None, locs=None, log=False
             ax.get_legend().remove()
         ax.set_ylim(y0)
         if _place_boxes_once(fig, ax, xy_sets, fixed, dict(legend_kw, fontsize=fs),
-                             log, max_iter, pad_px, prefer):
+                             log, max_iter, pad_px, prefer, room):
             return True
     # no room inside the panel: one row of legend entries just above it
     if ax.get_legend() is not None:
@@ -664,7 +754,8 @@ def place_boxes(fig, ax, xy_sets, fixed=(), legend_kw=None, locs=None, log=False
     return False
 
 
-def _place_boxes_once(fig, ax, xy_sets, fixed, legend_kw, log, max_iter, pad_px, prefer=None):
+def _place_boxes_once(fig, ax, xy_sets, fixed, legend_kw, log, max_iter, pad_px, prefer=None,
+                      room="above"):
     """Keep legend / text boxes from covering data on `ax`.
 
     xy_sets : list of (x, y) arrays in data coordinates (points, error-bar
@@ -743,7 +834,12 @@ def _place_boxes_once(fig, ax, xy_sets, fixed, legend_kw, log, max_iter, pad_px,
         # nothing fits: add headroom above the data (transforms update
         # immediately; box sizes in pixels don't change)
         lo, hi = ax.get_ylim()
-        if log:
+        if room == "below":              # growth: the fit box sits at the bottom
+            if log:
+                ax.set_ylim(lo / (hi / lo) ** 0.08, hi)
+            else:
+                ax.set_ylim(lo - 0.08 * (hi - lo), hi)
+        elif log:
             ax.set_ylim(lo, hi * (hi / lo) ** 0.08)
         else:
             ax.set_ylim(lo, hi + 0.08 * (hi - lo))
@@ -804,6 +900,7 @@ def _settings_of(args):
         "err_coeffs":             ([_num(x) for x in args.err_coeffs]
                                    if args.err_coeffs is not None else None),
         "unweighted":             bool(args.unweighted),
+        "growth":                 bool(getattr(args, "growth", False)),
         "title":                  args.title,
         "title_full":             args.title_full,
     }
@@ -847,6 +944,19 @@ def single_fit_record(args, time_fit, intensity_fit, popt, perr, model, resolved
             "B": _half_life(resolved["tau_B"][0], resolved["tau_B"][1],
                             resolved["tau_B"][2] == "fitted", gamma),
         }
+    elif isinstance(resolved, dict) and resolved.get("growth"):
+        gi = resolved["growth"]
+        rec = _record_base(args, "growth",
+                           ("I(t) = C + A·(1 - exp(-(t - t0)/τ))" if with_offset
+                            else "I(t) = A·(1 - exp(-(t - t0)/τ))") + f", t0 = {gi['t0']:.6g} s")
+        params = {"A": _param(popt[0], perr[0], "fitted"),
+                  "tau": _param(popt[1], perr[1], "fitted"),
+                  "growth_rate_per_s": _param(gi["S"], gi["dS"], "fitted"),
+                  "t0": _param(gi["t0"], None, "fixed")}
+        if with_offset:
+            params["C"] = _param(popt[2], perr[2], "fitted")
+        half_lives = ({} if gi.get("tau_at_limit")
+                      else {"growth": _half_life(popt[1], perr[1], True, gamma)})
     else:
         rec = _record_base(args, "decay",
                            "I(t) = A·exp(-t/τ)" + (" + C" if with_offset else ""))
@@ -1037,13 +1147,21 @@ def logbook_spec(record):
         items = _hl_items(hls.get("A", {}), 0) + _hl_items(hls.get("B", {}), 1)
     else:
         slots = [{"label": "Ion", "value": ions[0] if ions else ""}]
-        items = _hl_items(hls.get("decay", {}), None)
+        items = _hl_items(hls.get("decay") or hls.get("growth") or {}, None,
+                          "growth" if record.get("mode") == "growth" else "")
+        gr = res.get("parameters", {}).get("growth_rate_per_s")
+        if record.get("mode") == "growth" and gr:
+            from core.results_logbook import round_pair
+            v, e = round_pair(gr.get("value"), gr.get("error"))
+            items.append({"label": "Growth Rate A/τ", "value": v, "error": e, "unit": "/s",
+                          "slot": None})
     if harm:
         items.append({"label": "Harmonic h", "value": int(harm.group(1)), "slot": None})
     if res.get("chi2_ndf") is not None:
         items.append({"label": "χ²/ndf", "value": round(res["chi2_ndf"], 3), "slot": None})
     items += _settings_items(record)
-    mode = {"decay": "exponential decay", "bateman": "Bateman (A → B)",
+    mode = {"decay": "exponential decay", "growth": "exponential growth",
+            "bateman": "Bateman (A → B)",
             "joint": "joint parent + daughter (Bateman)"}.get(record.get("mode"), record.get("mode"))
     context = {"file": record.get("file"), "fit": mode, "model": record.get("model"),
                "error model": res.get("error_model") or "", "γ": st.get("gamma"),
@@ -1203,8 +1321,9 @@ def plot_decay(time, intensity, time_fit, intensity_fit, popt, perr, model, reso
     else:
         ax.plot(time_fit, intensity_fit, "o", ms=3,
                 color="black", label="Data (integrated power)")
-    ax.plot(t_dense, I_fit, "-", lw=2, color="#dd4444",
-            label="Bateman fit" if bateman else "Exponential fit")
+    growth = (resolved.get("growth") if (not bateman and isinstance(resolved, dict)) else None)
+    fit_name = "Bateman fit" if bateman else ("Growth fit" if growth else "Exponential fit")
+    ax.plot(t_dense, I_fit, "-", lw=2, color="#dd4444", label=fit_name)
 
     # Annotation box
     if bateman:
@@ -1214,7 +1333,7 @@ def plot_decay(time, intensity, time_fit, intensity_fit, popt, perr, model, reso
         half_life    = tau * np.log(2);  half_life_err = dtau * np.log(2)
         eq_text = make_equation_text_decay(popt, perr, with_offset,
                                            half_life, half_life_err, gamma,
-                                           coeffs=show_coeffs)
+                                           coeffs=show_coeffs, growth=growth)
 
     # (⟨I⟩ and the σ error-model note are printed to the terminal, not shown in the box)
     if chi2 is not None:
@@ -1223,10 +1342,11 @@ def plot_decay(time, intensity, time_fit, intensity_fit, popt, perr, model, reso
     if warning:
         eq_text += f"\n\n{warning}"
 
+    # a decay leaves the upper right empty, a growth the lower right
     par_box = ax.text(
-        0.97, 0.97, eq_text,
+        0.97, 0.03 if growth else 0.97, eq_text,
         transform=ax.transAxes,
-        va="top", ha="right",
+        va="bottom" if growth else "top", ha="right",
         fontsize=16,
         family="monospace",
         bbox=dict(boxstyle="round,pad=0.5", facecolor="white",
@@ -1243,11 +1363,13 @@ def plot_decay(time, intensity, time_fit, intensity_fit, popt, perr, model, reso
 
     hl_m = tau_m * np.log(2)
     t_half = time_fit[0] + hl_m
+    if growth:
+        marker_label = r"$t_{1/2}$ growth"
     if time_fit[0] <= t_half <= time_fit[-1]:
         ax.axvline(t_half, ls="--", lw=1, color="0.5",
                    label=f"{marker_label} (lab) = {format_time(hl_m)}")
 
-    mode_str = "Bateman chain" if bateman else "exponential decay"
+    mode_str = "Bateman chain" if bateman else ("exponential growth" if growth else "exponential decay")
     title = (
         f"{os.path.basename(filename)}   "
         f"[{freq_min:,.0f} – {freq_max:,.0f} Hz]   {mode_str}"
@@ -1274,6 +1396,12 @@ def plot_decay(time, intensity, time_fit, intensity_fit, popt, perr, model, reso
         sub   = f" − C" if C_bg != 0 else ""
         y_dat = intensity_fit - C_bg
         y_fit = I_fit - C_bg
+        if growth:
+            # still to grow: (C + A) − I, an exponential decay with the growth's τ
+            top = popt[0] + C_bg
+            sub = " (C + A − I)" if C_bg != 0 else " (A − I)"
+            y_dat = top - intensity_fit
+            y_fit = top - I_fit
         ok    = y_dat > 0
         n_bad = int(np.sum(~ok))
         if n_bad:
@@ -1286,7 +1414,7 @@ def plot_decay(time, intensity, time_fit, intensity_fit, popt, perr, model, reso
             ax_log.plot(time_fit[ok], y_dat[ok], "o", ms=3, color="black", label=f"Data{sub}")
         okf = y_fit > 0
         ax_log.plot(t_dense[okf], y_fit[okf], "-", lw=2, color="#dd4444",
-                    label=("Bateman fit" if bateman else "Exponential fit") + sub)
+                    label=fit_name + sub)
         if time_fit[0] <= t_half <= time_fit[-1]:
             ax_log.axvline(t_half, ls="--", lw=1, color="0.5")
         ax_log.set_yscale("log")
@@ -1354,7 +1482,10 @@ def plot_decay(time, intensity, time_fit, intensity_fit, popt, perr, model, reso
     if sigma_fit is not None:
         lin_pts += [(time_fit, intensity_fit + sigma_fit), (time_fit, intensity_fit - sigma_fit)]
     jobs = [dict(ax=ax, xy_sets=lin_pts, fixed=[par_box], legend_kw=dict(fontsize=18),
-                 prefer="below_fixed_right",
+                 prefer=None if growth else "below_fixed_right",
+                 room="below" if growth else "above",
+                 max_iter=16 if growth else 8,
+                 pad_px=14 if growth else 6,
                  locs=("upper center", "upper left", "center right", "lower left",
                        "lower center", "center"))]
     if ax_log is not None:
@@ -1383,7 +1514,8 @@ def plot_decay(time, intensity, time_fit, intensity_fit, popt, perr, model, reso
     if record is not None:
         add_save_button(fig, record)
         add_logbook_button(fig, record)
-        add_compare_button(fig, record)
+        if not growth:                  # the known half-lives are of decays
+            add_compare_button(fig, record)
     show_window()
 
     # Console summary
@@ -1414,7 +1546,14 @@ def plot_decay(time, intensity, time_fit, intensity_fit, popt, perr, model, reso
         A, tau   = popt[0], popt[1]
         dA, dtau = perr[0], perr[1]
         hl = tau * np.log(2);  dhl = dtau * np.log(2)
-        print(f"  Fit:  I(t) = A·exp(-t/τ)" + (" + C" if with_offset else ""))
+        if growth:
+            print("  Fit:  I(t) = " + ("C + " if with_offset else "") + "A·(1 - exp(-(t - t0)/τ)), "
+                  f"t0 = {format_time(growth['t0'])}")
+            print(f"  growth rate A/τ = {format_value(growth['S'], growth['dS'])} /s")
+            if growth.get("tau_at_limit"):
+                print("  τ not determined: much longer than the data (only A/τ is measured)")
+        else:
+            print(f"  Fit:  I(t) = A·exp(-t/τ)" + (" + C" if with_offset else ""))
         print(f"  A    = {format_value(A, dA)}")
         print(f"  τ    = {format_time(tau, dtau)}")
         if with_offset:
@@ -1723,6 +1862,8 @@ def main():
 
     if args.parent_window is not None:
         args.bateman = True          # joint mode is always a Bateman fit
+    global GROWTH
+    GROWTH = bool(args.growth) and not args.bateman
 
     args.baseline_params = None
     if args.baseline is not None:
@@ -1894,7 +2035,7 @@ def main():
             fit_warning = "Weighted refit failed: unweighted fit shown"
         else:
             if not args.bateman:
-                print(f"  Pass 1 (unweighted): τ = {format_time(popt1[1], perr1[1])}")
+                print(f"  Pass 1 (unweighted): τ = {format_time(popt1[1], perr1[1])}")  # noqa
                 print(f"  Pass 2 (weighted):   τ = {format_time(popt[1], perr[1])}")
 
     record = single_fit_record(args, time_fit, intensity_fit, popt, perr, model, resolved,

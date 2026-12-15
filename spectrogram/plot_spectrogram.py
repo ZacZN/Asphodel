@@ -2140,7 +2140,8 @@ async function lbOpen() {
     lbAddRow({label: 'Decay-Fit Region', value: _regIsBox('s') ? 'drawn box' : 'sliders'});
     lbAddRow({label: 'Drawn Box', value: boxTxt(_regBoxValues('s'))});
   }
-  lbAddRow({label: 'Decay-Fit Model', value: bat ? 'Bateman' : 'exponential decay'});
+  lbAddRow({label: 'Decay-Fit Model', value: bat ? 'Bateman'
+            : (document.getElementById('fitGrowth').checked ? 'exponential growth' : 'exponential decay')});
   lbAddRow({label: 'Offset', value: bat ? 'with offset (+ C)'
             : (chk('noOffset') === 'on' ? 'no offset' : 'with offset (+ C)')});
   lbAddRow({label: 'Fixed T½ Isomer (c.o.m.)', value: (bat && val('hlIso')) || 'off',
@@ -3323,11 +3324,22 @@ def decay_pane_html(tab, prefs, reg_box_mode):
       <label for="regBox">drawn box</label>
     </div>
 """ + _box_row("s", "Box", "Fit region from the drawn box (editable)")
-        model = """
+        g_on = "checked" if pref("fitGrowth") == "1" else ""
+        d_on = "" if g_on else "checked"
+        model = f"""
+    <div class="opt-grp" title="Decay: A·e^(-t/τ) + C.  Growth: C + A·(1 − e^(-(t − t₀)/τ)), t₀ = start of the fit; also gives the initial growth rate A/τ, which stays well measured when τ is much longer than the data">
+      <span>Model</span>
+      <input type="radio" name="fitKind" id="fitDecay" value="decay" {d_on}
+             onchange="savePref('fitGrowth', '')">
+      <label for="fitDecay">decay</label>
+      <input type="radio" name="fitKind" id="fitGrowth" value="growth" {g_on}
+             onchange="savePref('fitGrowth', '1')">
+      <label for="fitGrowth">growth</label>
+    </div>
     <div class="opt-grp">
       <span>Offset</span>
       <input type="checkbox" id="noOffset">
-      <label for="noOffset" title="Fit A·exp(-t/τ) with no constant background">no offset</label>
+      <label for="noOffset" title="Fit with no constant background C">no offset</label>
     </div>"""
         plots = f"""
     <div class="opt-grp" title="Extra panels in the fit plot">
@@ -4301,6 +4313,7 @@ async function runDecayFit() {{
       nAvg:  Math.max(1, Math.round(+document.getElementById('nAvg').value || 1)),
       gamma:    gammaRaw !== '' ? +gammaRaw : null,
       noOffset: !bateman && document.getElementById('noOffset').checked,
+      growth:   !bateman && document.getElementById('fitGrowth').checked,
       logPlot:   !bateman && document.getElementById('logPlotChk').checked,
       residuals: !bateman && document.getElementById('residChk').checked,
       noParams:  !_d('paramsChk').checked,
@@ -5038,6 +5051,8 @@ def serve(html, state):
                         cmd += ["--gamma", str(body["gamma"])]
                     if body.get("noOffset"):
                         cmd += ["--no-offset"]
+                    if body.get("growth") and not body.get("parentWindow"):
+                        cmd += ["--growth"]
                     if body.get("errCoeffs") is not None:
                         ea, eb = body["errCoeffs"]
                         cmd += ["--err-coeffs", str(float(ea)), str(float(eb))]
@@ -5276,7 +5291,8 @@ def serve(html, state):
                                         "parentMin", "parentMax", "bars3d", "fullOpen", "colorscale", "decayRegion",
                                         "heatColorscale", "solidColor",
                                         "logPlot", "residuals", "srchWidth",
-                                        "gammaB", "hideParams", "hideParamsB", "gammaR", "brCompareBl", "regFullTime", "brScan", "brScanStep", "brScanN"):
+                                        "gammaB", "hideParams", "hideParamsB", "gammaR", "brCompareBl", "regFullTime", "brScan", "brScanStep", "brScanN",
+                                        "fitGrowth"):
                         raise ValueError(f"unknown pref key: {pref_key!r}")
                     with _PREFS_LOCK:
                         prefs = read_prefs()

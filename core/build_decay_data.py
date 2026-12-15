@@ -334,6 +334,37 @@ class Scheme:
         return res
 
 
+def cascade_transitions(scheme, start):
+    """Every transition from level `start` (an isomer) down to the states the
+    cascade ends in (ground state or another NUBASE isomer): [(level index,
+    gamma, end level index or None, "isomer" | "cascade")], each transition
+    once.  "isomer": leaves the isomer; "cascade": below it.  Used to follow
+    an ion's charge through the cascade (each conversion removes an electron)."""
+    out, seen, todo = [], set(), [start]
+    while todo:
+        i = todo.pop(0)
+        if i in seen:
+            continue
+        seen.add(i)
+        lv = scheme.levels[i]
+        if i != start and match_state(scheme.states, lv["E"], lv["offset"]) is not None:
+            continue                                   # ends here (g.s. or isomer)
+        for g in lv["gammas"]:
+            end = None
+            if g["E"] is not None and lv["E"] is not None:
+                end_e = lv["E"] - g["E"]
+                tol = max(1.5, 0.002 * max(lv["E"], 1.0))
+                end = scheme.find(end_e, lv["offset"], tol)
+                if end is None and lv["offset"]:
+                    end = scheme.find(end_e, "", tol)
+                if end == i:
+                    end = None
+            out.append((i, g, end, "isomer" if i == start else "cascade"))
+            if end is not None and end not in seen:
+                todo.append(end)
+    return out
+
+
 def ic_share(level):
     """Internal-conversion share of the transitions leaving `level` (neutral
     atom, from CC), or None when no CC is known."""
@@ -487,10 +518,13 @@ def build_rows(sources, log=print, it_out=None):
                 rows.extend(_rows_for((_name(flag, nuc), "IT"), nuc, flag, states, nuc, nub, acc,
                                       src, "IT", ic=ic))
                 if it_out is not None:
-                    for g in levels[j]["gammas"]:
+                    srcname = f"ENSDF {src['dsid']} {nuc[0]}{nuc[1].upper()}"
+                    for i_lv, g, end, step in cascade_transitions(scheme, j):
                         it_out.append({"parent": _name(flag, nuc), "A": nuc[0], "sym": nuc[1],
                                        "parent_ex_keV": ex, **g,
-                                       "source": f"ENSDF {src['dsid']} {nuc[0]}{nuc[1].upper()}"})
+                                       "from_keV": levels[i_lv]["E"],
+                                       "to_keV": None if end is None else levels[end]["E"],
+                                       "step": step, "source": srcname})
                 break
     log(f"{len(rows)} rows")
     return rows

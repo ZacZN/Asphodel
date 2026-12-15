@@ -28,7 +28,7 @@ OUT_FILE = os.path.join(_HERE, "icc_subshells.csv")
 NUBASE_FILE = os.path.join(_HERE, "nubase_4.mas20")
 DEFAULT_BRICC = os.path.join(os.path.expanduser("~"), "Applications", "BrIcc")
 
-COLUMNS = ["parent", "parent_ex_keV", "transition_keV", "transition_unc", "multipolarity",
+COLUMNS = ["parent", "parent_ex_keV", "step", "from_keV", "to_keV", "transition_keV", "transition_unc", "multipolarity",
            "mixing_ratio", "mixing_unc", "gamma_ri", "gamma_ri_unc", "gamma_ti", "cc_ensdf",
            "cc_ensdf_unc", "alpha_total", "alpha_total_unc", "shells", "shells_unc",
            "source", "notes"]
@@ -39,11 +39,16 @@ SUBSHELLS = ["K", "L1", "L2", "L3", "M1", "M2", "M3", "M4", "M5",
 
 HEADER = """\
 # Asphodel: subshell internal-conversion coefficients of the transitions that
-# leave each isomer (read by core/decay_modes.py to scale conversion to an ion's
-# electrons).  Built by core/build_decay_data.py from ENSDF (transitions,
+# leave each isomer and of the cascade below it, down to the ground state or
+# another isomer (read by core/decay_modes.py to scale conversion to an ion's
+# electrons and follow its charge through the cascade).  Built by core/build_decay_data.py from ENSDF (transitions,
 # multipolarity, mixing ratio, gamma intensities) and BrIcc (coefficients, data
 # table BrIccFO, NEUTRAL atom).  Rows with source "manual" are kept by rebuilds
 # (a manual row for a parent replaces all its other rows).
+#   step                "isomer" (leaves the isomer: sets the ion's half-life) or
+#                       "cascade" (below it: only changes the daughter's charge)
+#   from_keV, to_keV    level the transition leaves / ends on (ENSDF energies;
+#                       to_keV empty when that level is not found)
 #   gamma_ri, gamma_ti  ENSDF relative gamma / total intensity of the transition
 #   cc_ensdf            ENSDF total conversion coefficient
 #   alpha_total         BrIcc total conversion coefficient
@@ -240,6 +245,9 @@ def build(transitions, exe, origin, out=OUT_FILE, log=print):
                 n_ok += 1
         rows.append({
             "parent": g["parent"], "parent_ex_keV": f"{g['parent_ex_keV']:g}",
+            "step": g.get("step") or "isomer",
+            "from_keV": "" if g.get("from_keV") is None else f"{g['from_keV']:g}",
+            "to_keV": "" if g.get("to_keV") is None else f"{g['to_keV']:g}",
             "transition_keV": g.get("Etext") or (f"{g['E']:g}" if g.get("E") is not None else ""),
             "transition_unc": unc_text(abs_unc(g.get("Etext"), g.get("DE"))),
             "multipolarity": g.get("M") or "", "mixing_ratio": g.get("MR") or "",
@@ -259,7 +267,7 @@ def build(transitions, exe, origin, out=OUT_FILE, log=print):
             log(f"  BrIcc: {k}/{len(transitions)} transitions")
     rows = _merge_manual(rows, read_csv(out))
     _write(rows, out, origin)
-    log(f"BrIcc: {n_ok} of {len(rows)} isomeric transitions with subshell coefficients "
+    log(f"BrIcc: {n_ok} of {len(rows)} transitions (isomeric + cascade) with subshell coefficients "
         f"-> {out}")
     return rows
 
