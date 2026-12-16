@@ -117,12 +117,17 @@ def central_fragment_ref(exp=None):
 
 
 def _fmt_mq(mq, unc, sys=False):
-    """'2.60123456 ± 0.00000012' (uncertainty to 2 significant digits, value
-    to the same decimals); without an uncertainty 9 decimals.  sys: '#'."""
+    """Concise notation: '2.531469532(16)' = 2.531469532 ± 0.000000016, the
+    uncertainty to 2 significant digits in units of the last decimal shown;
+    without an uncertainty 9 decimals.  sys: '#' (from systematics)."""
     tag = "#" if sys else ""
     if unc is not None and np.isfinite(unc) and unc > 0:
-        dec = int(min(12, max(6, 1 - math.floor(math.log10(unc)))))
-        return f"{mq:.{dec}f}{tag} ± {unc:.{dec}f}{tag}"
+        dec = int(min(12, max(0, 1 - math.floor(math.log10(unc)))))
+        digits = int(round(unc * 10 ** dec))
+        if digits >= 100 and dec > 0:      # rounded up to 3 digits (e.g. 99.6 -> 100)
+            dec -= 1
+            digits = int(round(unc * 10 ** dec))
+        return f"{mq:.{dec}f}({digits}){tag}"
     return f"{mq:.9f}{tag}"
 
 
