@@ -823,14 +823,15 @@ def central_fragment_box():
         cur = physics.central_fragment()
     except Exception:                      # no active experiment
         cur = ""
+    # (dcc.Input has no `title`: the hover text is on the wrapper)
     return html.Div([
         html.Label("Central Fragment", htmlFor="cf-input"),
         dcc.Input(id="cf-input", type="text", value=cur, debounce=True,
-                  placeholder="e.g. 195Au77+", className="cf-in",
-                  title="Ion the simulated-line tooltips measure the m/q difference from "
-                        "(this experiment). Enter or click away to save; empty = none."),
+                  placeholder="e.g. 195Au77+", className="cf-in"),
         html.Span(_cf_text(cur), id="cf-msg", className="cf-msg"),
-    ], className="cf")
+    ], className="cf",
+       title="Ion the simulated-line tooltips measure the m/q difference from "
+             "(this experiment). Enter or click away to save; empty = none.")
 
 
 def header():
