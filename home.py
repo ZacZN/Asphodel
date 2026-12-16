@@ -806,6 +806,33 @@ def notes_section():
     )
 
 
+def _cf_text(name):
+    """Note next to the Central Fragment box: its m/q, or a warning."""
+    if not name:
+        return "none set"
+    got = physics.ion_mq(name)
+    if got is None:
+        return f"⚠ '{name}' is not a known ion"
+    return f"m/q = {got[0]:.6f} u/e"
+
+
+def central_fragment_box():
+    """The experiment's Central Fragment (core/physics.py): every simulated-line
+    tooltip shows the % difference of the ion's m/q from it."""
+    try:
+        cur = physics.central_fragment()
+    except Exception:                      # no active experiment
+        cur = ""
+    return html.Div([
+        html.Label("Central Fragment", htmlFor="cf-input"),
+        dcc.Input(id="cf-input", type="text", value=cur, debounce=True,
+                  placeholder="e.g. 195Au77+", className="cf-in",
+                  title="Ion the simulated-line tooltips measure the m/q difference from "
+                        "(this experiment). Enter or click away to save; empty = none."),
+        html.Span(_cf_text(cur), id="cf-msg", className="cf-msg"),
+    ], className="cf")
+
+
 def header():
     exps = paths.list_experiments()
     cur = paths.experiment()
@@ -813,6 +840,7 @@ def header():
         html.Div(["Asphodel", html.Span(" ·")], className="logo"),
         dcc.Dropdown(id="exp-select", options=exps, value=cur, clearable=False, className="exp"),
         html.Button("+ New Experiment…", id="exp-new-open", className="btn small", n_clicks=0),
+        central_fragment_box(),
         html.Span(paths.experiment_dir(), className="path"),
         html.Span(className="spacer"),
         html.Button("⇅ Sync with APPC256", id="sync-open", className="btn small", n_clicks=0,
@@ -909,6 +937,11 @@ header{{height:52px;display:flex;align-items:center;gap:14px;padding:0 18px;bord
 header .logo{{font-weight:800;font-size:18px;letter-spacing:.5px}} header .logo span{{color:var(--accent)}}
 header .exp{{width:180px;font-size:13px}} header .path{{color:var(--muted);font-family:monospace;font-size:12px}}
 header .spacer{{flex:1}}
+header .cf{{display:flex;align-items:center;gap:6px;font-size:12px}}
+header .cf label{{color:var(--muted)}}
+header .cf-in{{width:110px;font-family:monospace;font-size:12px;padding:3px 6px;border:1px solid var(--line);border-radius:3px}}
+header .cf-in:focus{{outline:none;border-color:var(--accent)}}
+header .cf-msg{{color:var(--muted);font-size:11px;white-space:nowrap}}
 .banner{{background:var(--pale);border-bottom:1px solid var(--line);padding:6px 18px;font-size:12px;color:#8a4a10;min-height:28px}}
 .settings-warn{{border-left:4px solid var(--accent);color:#222}}
 .settings-warn ul{{margin:2px 0 2px 18px;padding:0}}
@@ -1305,6 +1338,25 @@ def save_physics(_n, values, ids):
     except (TypeError, ValueError) as exc:
         return f"⚠ Not saved: {exc}"
     return f"Saved {datetime.datetime.now():%H:%M:%S}."
+
+
+@app.callback(
+    Output("cf-msg", "children"),
+    Input("cf-input", "value"),
+    prevent_initial_call=True,
+)
+def save_central_fragment(name):
+    """Save the experiment's Central Fragment (tools use it at their next redraw)."""
+    name = (name or "").strip()
+    try:
+        physics.set_central_fragment(name)
+    except ValueError as exc:
+        return f"⚠ Not saved: {exc}"
+    except OSError as exc:
+        print(f"Central Fragment not saved: {exc}", flush=True)
+        return f"⚠ Not saved: {exc}"
+    print(f"Central Fragment of {paths.experiment()}: {name or '(none)'}", flush=True)
+    return _cf_text(name) + (" · saved" if name else " · cleared")
 
 
 @app.callback(

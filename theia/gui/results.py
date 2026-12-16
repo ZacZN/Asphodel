@@ -22,7 +22,7 @@ import dash
 from dash import dash_table, dcc, html, Input, Output, State
 
 from core import physics, segre_ids
-from core.physics import build_ion_database, hl_allowed
+from core.physics import build_ion_database, central_fragment_ref, hl_allowed
 from core.scan import (backfill_nearby, db_query, DEFAULTS, list_databases, load_config,
                        load_spectrum, natural_key, nearby_counted, parse_settings, read_kv,
                        read_run_info, save_config)
@@ -737,8 +737,10 @@ _SNIP_KEEP = 8
 
 
 def _snip_key(row, half_width, show_excluded, path):
+    # the Central Fragment too: the line tooltips show the distance from it
     return json.dumps([path, row.get("spectrum_id"), row.get("peak_id"), row.get("ion"),
-                       row.get("harmonic"), float(half_width or 1000), bool(show_excluded)],
+                       row.get("harmonic"), float(half_width or 1000), bool(show_excluded),
+                       central_fragment_ref()],
                       default=str)
 
 

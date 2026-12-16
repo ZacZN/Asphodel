@@ -1137,6 +1137,9 @@ def ion_rows(names):
         r["charge"] = p["q"]
         r["ion_mass_u"] = m_ion
         r["m/q"] = m_ion / p["q"]
+        # same as nubase_reader.df_nubase: NUBASE (+) NIST in quadrature
+        m_unc = np.hypot(r.get("atomic_mass_unc_u", np.nan), s_unc / 1000.0 / AMU_KEV)
+        r["m/q_unc"] = m_unc / p["q"]
         recs.append(r)
     if not recs:
         return pd.DataFrame(columns=["ion", "m/q"])

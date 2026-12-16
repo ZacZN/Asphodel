@@ -15,7 +15,8 @@ from dash import dcc, html, Input, Output, State
 
 from core import corrections, jsonfile, paths, physics
 from core.nubase_reader import df_nubase, diag_restrict, index_by_name, rect_restrict, unpack_npz
-from core.physics import apply_correction, build_hover_label, delta_f, ion_base_name
+from core.physics import (apply_correction, build_hover_label, central_fragment_ref, delta_f,
+                          ion_base_name)
 from core.scan import _load_json
 
 from .common import (ACCENT, BOX_BORDER, BOX_STYLE, HELP_STYLE, INPUT_STYLE, LABEL_STYLE,
@@ -182,6 +183,7 @@ def v_build_figure(file_path, spectrum_name, ref_name, ref_frequency, ref_harmon
 
         highlighted = {}            # (ion, h) -> [xs, ys, hover, f]
         first_sim = True
+        cf = central_fragment_ref()  # tooltips: % difference from the Central Fragment
 
         for h in shown:
             col = f"frequency_direct_{h}"
@@ -190,7 +192,7 @@ def v_build_figure(file_path, spectrum_name, ref_name, ref_frequency, ref_harmon
                 f = row[col]
                 if pd.isna(f) or f < freq_min or f > freq_max:
                     continue
-                label = build_hover_label(str(ion_name), row) + f"<br>Harmonic: {h}"
+                label = build_hover_label(str(ion_name), row, cf) + f"<br>Harmonic: {h}"
                 if correction_enabled:
                     label += (f"<br>f_sim (uncorrected) = {row[f'frequency_uncorr_{h}']:.1f} Hz"
                               f"<br>f_sim (corrected) = {f:.1f} Hz")

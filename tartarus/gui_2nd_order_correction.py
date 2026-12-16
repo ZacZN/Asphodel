@@ -294,8 +294,9 @@ def split_key(key):
 
 
 @lru_cache(maxsize=16)
-def _sim_lines(path, mtime, ion_key, f_ref, ref_h, gamma_t, h, f_ref_h):
-    """Simulated lines of harmonic h (cached): DataFrame key, ion, h, f_sim, hover, is_ref."""
+def _sim_lines(path, mtime, ion_key, f_ref, ref_h, gamma_t, h, f_ref_h, cf=None):
+    """Simulated lines of harmonic h (cached): DataFrame key, ion, h, f_sim, hover, is_ref.
+    cf: the Central Fragment (name, m/q) the hover labels were made for (cache key only)."""
     ff, _ = _load(path, mtime)
     ion_db, ref_mq = physics.build_ion_database(*ion_key)
     sims = physics.simulate_frequencies(ion_db, ref_mq, f_ref, ref_h, gamma_t, [h], False,
@@ -335,7 +336,7 @@ def model(s, state):
     ion_key = (tuple(s["z_lims"]), tuple(s["n_lims"]), tuple(s["el1"]), tuple(s["el2"]),
                s["ref_name"], float(s["mq_width"]))
     lines = _sim_lines(path, mtime, ion_key, f_ref, s["ref_harmonic"], s["gamma_t"], h,
-                       float(refs[h])).copy()
+                       float(refs[h]), physics.central_fragment_ref()).copy()
     k = float((state.get("k") or {}).get(str(h), 1.0))
     offsets = state.get("offsets") or {}
     assign = state.get("assign") or {}

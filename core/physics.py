@@ -22,6 +22,7 @@ Shared physics for the Asphodel suite.
 
 import json
 import math
+import os
 import re
 from functools import lru_cache
 
@@ -50,12 +51,128 @@ def ion_base_name(ion_name: str) -> str:
     return re.sub(r"\d+\+$", "", ion_name)
 
 
-def build_hover_label(ion_name: str, row: "pd.Series") -> str:
+# ---------------------------------------------------------------------------
+# Central Fragment (per experiment, chosen on the home page)
+# ---------------------------------------------------------------------------
+# Kept in <experiment>/settings/experiment.json {"central_fragment": "195Au77+"}
+# (not in physics.json: it is not a tool default and no tool overrides it).
+# Every simulated-line tooltip shows the ion's m/q and its signed percent
+# difference from the Central Fragment's m/q: (m/q - m/q_CF) / m/q_CF * 100.
+
+EXPERIMENT_FILE = "experiment.json"
+_CF_SEEN = {}                     # settings path -> (mtime, (name, m/q) or None)
+
+
+@lru_cache(maxsize=256)
+def ion_mq(name):
+    """(m/q, m/q_unc) in u/e of any NUBASE ion ('195Au77+', 'm186Hf72+'),
+    electron binding included, or None if it is not a known ion."""
+    from . import decay_modes          # (imports physics lazily too)
+    db = decay_modes.ion_rows([str(name or "").strip()])
+    if not len(db):
+        return None
+    r = db.iloc[0]
+    mq = float(r["m/q"])
+    unc = r.get("m/q_unc", np.nan)
+    unc = float(unc) if unc is not None and pd.notna(unc) else float("nan")
+    return (mq, unc) if np.isfinite(mq) else None
+
+
+def central_fragment(exp=None):
+    """Name of the experiment's Central Fragment ('' if none is set)."""
+    d = jsonfile.read(paths.settings_file(EXPERIMENT_FILE, exp), {})
+    return str((d or {}).get("central_fragment") or "").strip()
+
+
+def set_central_fragment(name, exp=None):
+    """Set (or clear, with '') the experiment's Central Fragment.  Raises
+    ValueError if `name` is not a known ion.  Returns (name, m/q or None)."""
+    name = str(name or "").strip()
+    mq = None
+    if name:
+        got = ion_mq(name)
+        if got is None:
+            raise ValueError(f"'{name}' is not a known ion (write it like 195Au77+ or m186Hf72+)")
+        mq = got[0]
+    jsonfile.update(paths.settings_file(EXPERIMENT_FILE, exp), {"central_fragment": name})
+    return name, mq
+
+
+def central_fragment_ref(exp=None):
+    """(name, m/q) of the experiment's Central Fragment, or None if none is
+    set or it is not a known ion.  Re-read only when the settings file changes."""
+    try:
+        path = paths.settings_file(EXPERIMENT_FILE, exp)
+        mtime = os.path.getmtime(path) if os.path.exists(path) else None
+    except Exception:                  # no active experiment etc.
+        return None
+    seen = _CF_SEEN.get(path)
+    if seen is not None and seen[0] == mtime:
+        return seen[1]
+    name = central_fragment(exp) if mtime is not None else ""
+    got = ion_mq(name) if name else None
+    ref = (name, got[0]) if got else None
+    _CF_SEEN[path] = (mtime, ref)
+    return ref
+
+
+def _fmt_mq(mq, unc, sys=False):
+    """'2.60123456 ± 0.00000012' (uncertainty to 2 significant digits, value
+    to the same decimals); without an uncertainty 9 decimals.  sys: '#'."""
+    tag = "#" if sys else ""
+    if unc is not None and np.isfinite(unc) and unc > 0:
+        dec = int(min(12, max(6, 1 - math.floor(math.log10(unc)))))
+        return f"{mq:.{dec}f}{tag} ± {unc:.{dec}f}{tag}"
+    return f"{mq:.9f}{tag}"
+
+
+def _fmt_pct(p):
+    """Signed percent with ~3 significant digits, never in e-notation."""
+    if p == 0:
+        return "0 %"
+    dec = 4 if abs(p) >= 0.01 else int(min(10, 2 - math.floor(math.log10(abs(p)))))
+    return f"{p:+.{dec}f} %".replace("-", "−")
+
+
+_ACTIVE = object()
+
+
+def mq_lines(ion_name, row, cf=_ACTIVE):
+    """The tooltip's m/q line and Central-Fragment line ([] if the row has no m/q)."""
+    mq = row.get("m/q", None) if hasattr(row, "get") else None
+    try:
+        mq = float(mq)
+    except (TypeError, ValueError):
+        return []
+    if not np.isfinite(mq):
+        return []
+    unc = row.get("m/q_unc", None)
+    try:
+        unc = float(unc)
+    except (TypeError, ValueError):
+        unc = float("nan")
+    out = [f"m/q = {_fmt_mq(mq, unc, bool(row.get('m.e. sys?', False)))} u/e"]
+    if cf is _ACTIVE:
+        cf = central_fragment_ref()
+    if cf:
+        cf_name, cf_mq = cf
+        if str(ion_name) == cf_name:
+            out.append("Central Fragment")
+        else:
+            out.append(f"From Central Fragment ({cf_name}): "
+                       f"{_fmt_pct((mq - cf_mq) / cf_mq * 100.0)}")
+    return out
+
+
+def build_hover_label(ion_name: str, row: "pd.Series", cf=_ACTIVE) -> str:
     """Build a rich hover label for an ion frequency line.
 
     Always shows the ion name and its lifetime (T ± T_unc T_unit).
     For isomers (name begins with a letter, e.g. ``m186Hf72+``) also shows
     the excitation energy (E_x ± E_x_unc keV).
+    If the row has an m/q (an ion, not a bare nuclide) also its m/q ± unc and
+    the signed percent difference from the experiment's Central Fragment
+    (cf = (name, m/q); default: the active experiment's; None = no CF line).
     Values containing '#' are theoretical and the symbol is preserved as-is.
     """
     def _val(key: str) -> str:
@@ -96,6 +213,9 @@ def build_hover_label(ion_name: str, row: "pd.Series") -> str:
             me_line += f" ± {_fmt_float(me_unc_raw)}{prefix}"
         me_line += " keV"
         lines.append(me_line)
+
+    # --- m/q and distance from the Central Fragment ---
+    lines += mq_lines(ion_name, row, cf)
 
     # --- Lifetime ---
     t_val  = _val("T")
@@ -182,10 +302,16 @@ def hl_cut_text(s):
             + (" or unknown" if s.get("exclude_unknown_hl") else ""))
 
 
-@lru_cache(maxsize=8)
 def build_ion_database(z_lims, n_lims, el1, el2, ref_name, mq_width):
     """Bare, H-, He- and Li-like ions inside the selection, restricted to the
-    m/q window around the reference ion (as in viewer.py).  Cached."""
+    m/q window around the reference ion (as in viewer.py).  Cached; the hover
+    labels follow the active experiment's Central Fragment."""
+    return _build_ion_database(z_lims, n_lims, el1, el2, ref_name, mq_width,
+                               central_fragment_ref())
+
+
+@lru_cache(maxsize=8)
+def _build_ion_database(z_lims, n_lims, el1, el2, ref_name, mq_width, cf):
     frames = []
     for electrons in (0, 1, 2, 3):
         d = df_nubase(electrons=electrons)
@@ -207,7 +333,8 @@ def build_ion_database(z_lims, n_lims, el1, el2, ref_name, mq_width):
     db["ion"] = db.index.astype(str)
     db["ion_base"] = db["ion"].map(ion_base_name)
     db["half_life_s"] = [half_life_seconds(t, u) for t, u in zip(db["T"], db["T_unit"])]
-    db["hover"] = [build_hover_label(name, row) for name, (_, row) in zip(db["ion"], db.iterrows())]
+    db["hover"] = [build_hover_label(name, row, cf)
+                   for name, (_, row) in zip(db["ion"], db.iterrows())]
     return db.reset_index(drop=True), float(mq_ref)
 
 
