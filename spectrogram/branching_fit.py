@@ -46,6 +46,7 @@ import os
 import sys
 import argparse
 import json
+import re
 
 import numpy as np
 import matplotlib.pyplot as plt
@@ -852,7 +853,7 @@ def plot(args, fits, rows, exp_note):
         pass
     gs = GridSpec(nrow_top + 1, 2 * ncol, figure=fig,
                   height_ratios=[1] * nrow_top + [1.25], hspace=0.55, wspace=0.6,
-                  top=0.88, bottom=0.14, left=0.06, right=0.98)
+                  top=0.88, bottom=0.12, left=0.06, right=0.98)
     title = args.title_full or (f"Branching Fit: {fits[0]['ion'] or 'parent'} → " +
                                 ", ".join(f["ion"] or f["name"] for f in fits[1:]))
     fig.suptitle(fmt(title), fontsize=17, y=0.975)
@@ -970,22 +971,91 @@ def plot(args, fits, rows, exp_note):
     h, l = ax2.get_legend_handles_labels()
     if h:
         place_legend(fig, ax2, h, l, fontsize=9)
-    notes = ["Each box fitted on its own: parent A·e^(−u/τ) + C; daughters "
-             "B + D0·e^(−λ_D u) + A·λ_P/(λ_P − λ_D)·(e^(−λ_D u) − e^(−u/τ)) with the daughter's "
-             "own λ_D fixed (rest-frame T½ × γ; its uncertainty is in A and τ), or C + A·(1 − e^(−u/τ)) "
-             "when it does not decay; u = t − t_start. b = (A/q²)/(A_P/q_P²); not forced to add up to 1."]
+    # Shown in the "Fit Notes" popout (button under the plots), not on the figure.
+    # Mathtext segments contain no spaces, so the word wrap never splits one.
+    notes = [r"Each box fitted on its own: parent $A\,e^{-u/\tau}+C$; daughters "
+             r"$B+D_0\,e^{-\lambda_\mathrm{D}u}+A\,\lambda_\mathrm{P}/(\lambda_\mathrm{P}"
+             r"-\lambda_\mathrm{D})\,(e^{-\lambda_\mathrm{D}u}-e^{-u/\tau})$ with the daughter's "
+             r"own $\lambda_\mathrm{D}$ fixed (rest-frame $T_{1/2}\times\gamma$; its uncertainty is "
+             r"in $A$ and $\tau$), or $C+A\,(1-e^{-u/\tau})$ when it does not decay; "
+             r"$u=t-t_\mathrm{start}$.  "
+             r"$b=(A/q^2)/(A_\mathrm{P}/q_\mathrm{P}^2)$; not forced to add up to 1."]
     if rows and rows[0].get("backgrounds"):
         mk = next(b["label"] for b in rows[0]["backgrounds"] if b["main"])
         notes.append(f"Filled points / curves: {mk}. Grey hollow points: the same fits with the "
                      "other background treatments (BrPLS with the page's settings over the "
                      "loaded frequency range; daughter half-life as plotted). Numbers in Output.")
     if exp_note:
-        notes.append(exp_note)
+        notes.append(fmt(exp_note))            # ions as ²⁰¹Au⁷⁸⁺; escapes any literal $
     miss = [r["box"] for r in d if r.get("branch") is None]
     if miss:
-        notes.append("No q²-corrected value for " + ", ".join(miss) +
-                     " (ion name missing on that box or on the parent).")
-    fig.text(0.06, 0.012, "  ".join(notes), fontsize=8.5, color="#555", wrap=True)
+        notes.append(fmt("No q²-corrected value for " + ", ".join(miss) +
+                         " (ion name missing on that box or on the parent)."))
+    add_notes_button(fig, notes, [0.06, 0.012, 0.09, 0.04])
+    return fig
+
+
+def add_notes_button(fig, notes, rect, title="Branching Fit"):
+    """'Fit Notes' button under the plots: opens the model / expected-value notes
+    in their own window instead of printing them on the figure."""
+    from matplotlib.widgets import Button
+    ax_btn = fig.add_axes(rect)
+    try:
+        ax_btn.set_in_layout(False)
+    except AttributeError:
+        pass
+    btn = Button(ax_btn, "Fit Notes", color="#fff4ec", hovercolor="#f57d15")
+    btn.label.set_fontsize(12)
+    windows = []
+
+    def on_click(_event):
+        try:
+            windows.append(show_notes_window(notes, title))
+        except Exception as exc:
+            print(f"Could not open the fit notes: {exc}")
+
+    btn.on_clicked(on_click)
+    fig._notes_button = btn                       # keep a reference (else it stops responding)
+    fig._notes_windows = windows
+    return btn
+
+
+def show_notes_window(notes, title="Branching Fit", width_in=11.0, fontsize=10):
+    """A window with the notes: one paragraph per group of sentences (separated by two
+    spaces in the note strings), word-wrapped by rendered width so mathtext lines fill
+    the window."""
+    paras = [p.strip() for n in notes for p in re.split(r"\s{2,}", n) if p.strip()]
+    fig = plt.figure(figsize=(width_in, 4))
+    try:
+        fig.canvas.manager.set_window_title(f"Fit Notes · {title}")
+    except AttributeError:
+        pass
+    renderer = fig.canvas.get_renderer()
+    probe = fig.text(0, 0, "", fontsize=fontsize)
+    max_px = 0.95 * width_in * fig.dpi
+
+    def fits(line):
+        probe.set_text(line)
+        return probe.get_window_extent(renderer).width <= max_px
+
+    lines = []
+    for p in paras:
+        cur = ""
+        for w in p.split(" "):                     # mathtext segments contain no spaces
+            cand = f"{cur} {w}" if cur else w
+            if cur and not fits(cand):
+                lines.append(cur)
+                cur = w
+            else:
+                cur = cand
+        lines += [cur, ""]
+    probe.remove()
+    lines = lines[:-1] or ["(no notes)"]
+    h = 0.6 + 0.25 * len(lines)
+    fig.set_size_inches(width_in, h)
+    fig.text(0.025, 1 - 0.3 / h, "\n".join(lines), va="top", ha="left", fontsize=fontsize,
+             color="#333", linespacing=1.55)
+    fig.show()
     return fig
 
 
