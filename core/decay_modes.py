@@ -1317,8 +1317,35 @@ def _t_fmt_unc(v, lo, hi):
     return f"{x:.{dec}f} +{up:.{dec}f} −{dn:.{dec}f} {unit}"
 
 
+_BR_MODES = {"B-": "β⁻", "B+": "β⁺", "A": "α", "EC": "EC", "IT": "IT", "SF": "SF"}
+
+
+def _readable_br(br):
+    """NUBASE decay-mode string 'B-=100;B-n=0.3' -> 'β⁻ 100 %, β⁻n 0.3 %'."""
+    out = []
+    for part in str(br or "").split(";"):
+        m = re.match(r"\s*([A-Za-z+-]+?)\s*([=<>~?]+)\s*(.*)$", part)
+        if not m:
+            if part.strip():
+                out.append(part.strip())
+            continue
+        mode, rel, val = m.groups()
+        name = _BR_MODES.get(mode) or next((v + mode[len(k):] for k, v in _BR_MODES.items()
+                                            if mode.startswith(k) and k in ("B-", "B+")), mode)
+        rel = "" if rel == "=" else rel + " "
+        out.append(f"{name} {rel}{val} %" if val else f"{name} {rel}".strip())
+    return ", ".join(out) or "no decay modes"
+
+
 def _no_ion_reason(nuclide, br, by_mode, itc):
     """Plain-language reason why the ion's half-life cannot be worked out."""
+    if "IT" not in by_mode and nuclide[:1].isdigit():
+        # Ground state: no isomeric transition, so no conversion to scale. No ";" here:
+        # branching_fit.py shows only the text before the first one.
+        return (f"{nuclide} is a ground state ({_readable_br(br)}), so it has no isomeric "
+                f"transition and no internal conversion to scale to the charge state: the "
+                f"NUBASE2020 atom half-life is used unchanged (charge-state effects on β decay, "
+                f"e.g. bound-state β⁻, are not included yet)")
     if "IT" not in by_mode:
         return (f"NUBASE2020 gives {nuclide} no IT branch ({br or 'no decay modes'}); so far "
                 f"only internal conversion is scaled to the ion's charge state")

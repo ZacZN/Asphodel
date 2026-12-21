@@ -282,8 +282,11 @@ def daughter_halflives(ion, setting):
     for s in ("atom", "ion"):
         if not known[s].get("usable") and ion:
             why = str(known[s].get("note") or "").split(";")[0]
-            what = "charge-state (ion)" if s == "ion" else "NUBASE atom"
-            notes.append(f"{ion}: no {what} half-life ({why})")
+            if s == "ion" and known["atom"].get("usable"):
+                notes.append(f"{ion}: half-life not corrected for the charge state, because {why}.")
+            else:
+                what = "charge-state (ion)" if s == "ion" else "NUBASE atom"
+                notes.append(f"{ion}: no {what} half-life ({why})")
         elif known[s].get("note") and s == "atom" and known[s]["note"] != "stable":
             notes.append(f"{ion}: NUBASE half-life {known[s]['note']}")
     setting = str(setting).strip().lower()
