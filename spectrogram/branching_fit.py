@@ -765,6 +765,75 @@ def report(rows, gamma):
 # Plot
 # ---------------------------------------------------------------------------
 
+def _data_points(ax):
+    """Display-coordinate boxes (x0, y0, x1, y1) of everything drawn in data
+    coordinates on ax: markers, error bars and caps (axhline etc. left out)."""
+    import matplotlib.collections as mcoll
+    out = []
+    for ln in ax.get_lines():
+        if ln.get_transform() != ax.transData or not ln.get_visible():
+            continue
+        xy = ax.transData.transform(np.column_stack(ln.get_data()).astype(float))
+        pad = (ln.get_markersize() or 0) * fig_dpi(ax) / 72.0 / 2 + 2
+        for x, y in xy:
+            if np.isfinite(x) and np.isfinite(y):
+                out.append((x - pad, y - pad, x + pad, y + pad))
+    for c in ax.collections:
+        if isinstance(c, mcoll.LineCollection) and c.get_visible():
+            for seg in c.get_segments():
+                if len(seg):
+                    xy = ax.transData.transform(np.asarray(seg, float))
+                    out.append((xy[:, 0].min() - 2, xy[:, 1].min(), xy[:, 0].max() + 2,
+                                xy[:, 1].max()))
+    return out
+
+
+def fig_dpi(ax):
+    return ax.figure.dpi
+
+
+def place_legend(fig, ax, handles, labels, **kw):
+    """Put the legend where it covers no data point or error bar: try each
+    corner and side; if every place is taken, raise the top of the y range
+    (in small steps) until an upper position is free.  Done again whenever
+    the window is resized, since the legend keeps its size in points while
+    the data spread out with the axes."""
+    locs = ["upper right", "upper left", "lower right", "lower left", "center right",
+            "center left", "upper center", "lower center"]
+    base = ax.get_ylim()
+
+    def free(loc, renderer):
+        leg = ax.legend(handles, labels, loc=loc, **kw)
+        bb = leg.get_window_extent(renderer)
+        for x0, y0, x1, y1 in _data_points(ax):
+            if x1 >= bb.x0 and x0 <= bb.x1 and y1 >= bb.y0 and y0 <= bb.y1:
+                return False
+        return True
+
+    def place(_evt=None):
+        renderer = fig.canvas.get_renderer()
+        ax.set_ylim(*base)
+        for loc in locs:
+            if free(loc, renderer):
+                break
+        else:
+            lo, hi = base
+            for k in range(1, 41):          # make room above the data, 5 % at a time
+                ax.set_ylim(lo, hi + 0.05 * k * (hi - lo))
+                if any(free(loc, renderer) for loc in ("upper right", "upper left",
+                                                       "upper center")):
+                    break
+            else:
+                ax.set_ylim(*base)
+                ax.legend(handles, labels, loc="best", **kw)
+        if _evt is not None:
+            fig.canvas.draw_idle()
+
+    place()
+    fig.canvas.mpl_connect("resize_event", place)
+    fig._place_legend_again = place
+
+
 # legend labels of the Branching Ratios panel (matplotlib mathtext)
 LAB_RAW = r"Measured Amplitude Ratio $A_\mathrm{daughter}\,/\,A_\mathrm{parent}$"
 LAB_BRANCH = (r"Measured Branch $(A_\mathrm{daughter}/q_\mathrm{daughter}^2)\,/\,"
@@ -900,7 +969,7 @@ def plot(args, fits, rows, exp_note):
     ax2.set_title("Branching Ratios" + (f"   ({s_txt})" if s_txt else ""), fontsize=12)
     h, l = ax2.get_legend_handles_labels()
     if h:
-        ax2.legend(h, l, fontsize=9, loc="best")
+        place_legend(fig, ax2, h, l, fontsize=9)
     notes = ["Each box fitted on its own: parent A·e^(−u/τ) + C; daughters "
              "B + D0·e^(−λ_D u) + A·λ_P/(λ_P − λ_D)·(e^(−λ_D u) − e^(−u/τ)) with the daughter's "
              "own λ_D fixed (rest-frame T½ × γ; its uncertainty is in A and τ), or C + A·(1 − e^(−u/τ)) "
