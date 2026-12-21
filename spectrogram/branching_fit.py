@@ -1023,13 +1023,20 @@ def add_notes_button(fig, notes, rect, title="Branching Fit", ion=None):
     return btn
 
 
+NOTES_SCHEME_IN = 8.1          # level-scheme width (inches) when the window is wide enough
+
+
 def show_notes_window(notes, title="Branching Fit", fontsize=10, ion=None):
     """A window with the notes: one paragraph per group of sentences (separated by two
     spaces in the note strings), word-wrapped by rendered width so mathtext lines fill
     the space.  With `ion` (the parent, e.g. m201Au78+), the isomer's level scheme is
     drawn on the left, each value coloured known / tentative / unknown
-    (core/level_scheme_plot.py)."""
-    scheme_h, n_levels = 0.0, 0
+    (core/level_scheme_plot.py).
+
+    Laid out again on every resize: the scheme keeps its width (shrinking only in a
+    narrow window), and the notes start right of the scheme's drawn extent (its text
+    included) and are re-wrapped to the width that is left, so the two never overlap."""
+    scheme_h = 0.0
     if ion:
         try:
             from core import level_scheme_plot as lsp
@@ -1039,41 +1046,20 @@ def show_notes_window(notes, title="Branching Fit", fontsize=10, ion=None):
         except Exception as exc:                       # noqa: BLE001
             print(f"Level scheme not drawn: {exc}")
             ion = None
-    width_in = 18.0 if ion else 11.0
-    text_x, text_w = (0.47, 0.51) if ion else (0.025, 0.95)
-    paras = [p.strip() for n in notes for p in re.split(r"\s{2,}", n) if p.strip()]
+    paras = [p.strip() for n in notes for p in re.split(r"\s{2,}", n) if p.strip()] \
+        or ["(no notes)"]
+    width_in = NOTES_SCHEME_IN + 9.5 if ion else 11.0
     fig = plt.figure(figsize=(width_in, 4))
     try:
         fig.canvas.manager.set_window_title(f"Fit Notes · {title}")
     except AttributeError:
         pass
-    renderer = fig.canvas.get_renderer()
-    probe = fig.text(0, 0, "", fontsize=fontsize)
-    max_px = text_w * width_in * fig.dpi
-
-    def fits(line):
-        probe.set_text(line)
-        return probe.get_window_extent(renderer).width <= max_px
-
-    lines = []
-    for p in paras:
-        cur = ""
-        for w in p.split(" "):                     # mathtext segments contain no spaces
-            cand = f"{cur} {w}" if cur else w
-            if cur and not fits(cand):
-                lines.append(cur)
-                cur = w
-            else:
-                cur = cand
-        lines += [cur, ""]
-    probe.remove()
-    lines = lines[:-1] or ["(no notes)"]
-    h = max(0.6 + 0.25 * len(lines), scheme_h)
-    fig.set_size_inches(width_in, h)
-    fig.text(text_x, 1 - 0.3 / h, "\n".join(lines), va="top", ha="left", fontsize=fontsize,
-             color="#333", linespacing=1.55)
+    txt = fig.text(0, 1, "", va="top", ha="left", fontsize=fontsize, color="#333",
+                   linespacing=1.55)
+    probe = fig.text(0, 0, "", fontsize=fontsize, visible=False)
+    ax = None
     if ion:
-        ax = fig.add_axes([0.01, 0.2 / h, 0.45, 1 - 0.45 / h])
+        ax = fig.add_axes([0.01, 0.05, 0.45, 0.9])
         try:
             lsp.draw_level_scheme(ax, ion, fmt=df.format_title_mathtext)
         except Exception as exc:                       # noqa: BLE001
@@ -1081,6 +1067,48 @@ def show_notes_window(notes, title="Branching Fit", fontsize=10, ion=None):
             ax.text(0.5, 0.5, f"Level scheme not drawn: {exc}", ha="center", va="center",
                     transform=ax.transAxes, fontsize=9, color="#9a9a9a", wrap=True)
         ax.set_title("Decay Path", fontsize=12, loc="left")
+
+    def wrap(max_px, renderer):
+        probe.set_visible(True)
+        lines = []
+        for p in paras:
+            cur = ""
+            for w in p.split(" "):                 # mathtext segments contain no spaces
+                cand = f"{cur} {w}" if cur else w
+                probe.set_text(cand)
+                if cur and probe.get_window_extent(renderer).width > max_px:
+                    lines.append(cur)
+                    cur = w
+                else:
+                    cur = cand
+            lines += [cur, ""]
+        probe.set_visible(False)
+        return lines[:-1]
+
+    def layout(_event=None):
+        renderer = fig.canvas.get_renderer()
+        W, H, dpi = fig.bbox.width, fig.bbox.height, fig.dpi
+        if W < 50 or H < 50:
+            return
+        pad = 0.25 * dpi
+        x0 = 0.25 * dpi
+        if ax is not None:
+            w = min(NOTES_SCHEME_IN * dpi, 0.6 * W)
+            ax.set_position([0.1 * dpi / W, 0.2 * dpi / H, w / W, 1 - 0.45 * dpi / H])
+            x0 = ax.get_tightbbox(renderer).x1 + pad     # right edge of everything drawn
+        max_px = max(150.0, W - x0 - pad)
+        txt.set_text("\n".join(wrap(max_px, renderer)))
+        txt.set_position((x0 / W, 1 - 0.3 * dpi / H))
+        if _event is not None:
+            fig.canvas.draw_idle()
+
+    # first layout at the design size, then set the height the text and scheme need
+    layout()
+    n_lines = txt.get_text().count("\n") + 1
+    fig.set_size_inches(width_in, max(0.6 + 0.25 * n_lines, scheme_h))
+    layout()
+    fig.canvas.mpl_connect("resize_event", layout)
+    fig._notes_layout = layout                    # keep a reference with the figure
     fig.show()
     return fig
 
