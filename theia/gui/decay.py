@@ -119,7 +119,11 @@ def _decay_table(zoomed, nav, ctx):
         html.Span(f"  ·  ≈ {t['t_half_ion']} (this ion)" if t.get("t_half_ion") else "",
                   title=t.get("t_half_ion_note") or "",
                   style={"color": "#555", "fontSize": "12px", "fontWeight": "600"}),
-    ], style={"fontSize": "13px", "marginBottom": "2px"})]
+    ] + [html.Span(f"  ·  ≈ {x['text']} (hyperfine {x['label']})",
+                   title="hyperfine: H-like ion in a single hyperfine state (see the notes)",
+                   style={"color": "#555", "fontSize": "12px"})
+         for x in t.get("t_half_ion_hf") or []],
+        style={"fontSize": "13px", "marginBottom": "2px"})]
     back = None
     if nav and not _same(nav["cur"], nav["root"]):
         back = nav["root"]["ion"]

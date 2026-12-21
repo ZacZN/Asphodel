@@ -209,6 +209,7 @@ def _decay_data():
 def reload_data():
     _decay_data.cache_clear()
     _icc_data.cache_clear()
+    _moments.cache_clear()
 
 
 # ===========================================================================
@@ -456,6 +457,284 @@ def cascade_charges(nuclide, z, electrons):
     return {"ion": ion, "atom": atom, "steps": steps, "notes": list(dict.fromkeys(notes))}
 
 
+# ===========================================================================
+# Hyperfine states of H-like ions (core/hyperfine.py)
+# ===========================================================================
+
+MOMENTS_FILE = os.path.join(_HERE, "nuclear_moments.csv")
+
+
+@lru_cache(maxsize=1)
+def _moments():
+    """{nuclide: row} from nuclear_moments.csv (manual rows first)."""
+    out = {}
+    if not os.path.exists(MOMENTS_FILE):
+        return out
+    with open(MOMENTS_FILE, encoding="utf-8") as fh:
+        rows = list(csv.DictReader(l for l in fh if not l.startswith("#")))
+    for r in sorted(rows, key=lambda r: (r.get("source") or "").strip().lower() != "manual"):
+        out.setdefault(r["nuclide"], r)
+    return out
+
+
+def magnetic_moment(nuclide):
+    """{mu, signed, text, source} of a NUBASE state, or None.  ENSDF sometimes
+    gives only |mu| (no sign): signed is then False."""
+    r = _moments().get(nuclide)
+    if not r:
+        return None
+    t = (r.get("mu_nm") or "").strip()
+    mu = _f(t)
+    if mu is None:
+        return None
+    unc = (r.get("mu_unc") or "").strip()
+    return {"mu": mu, "signed": t[:1] in "+-", "source": r.get("source") or "",
+            "text": f"{t}{'(' + unc + ')' if unc else ''} μN ({r.get('source') or '?'}"
+                    f"{', ' + r['notes'] if r.get('notes') else ''})"}
+
+
+def hyperfine_cascade(nuclide, z, electrons, p_mag=None):
+    """The isomer's decay in an H-like ion (one 1s electron) from a single
+    hyperfine state, followed down the gamma cascade (see core/hyperfine.py).
+
+    Returns None for other charge states; else a dict:
+      available (False: reason says why, e.g. data built before the spins),
+      cases [{F, label, ion {gamma, pair, ic1, ic2, cascade_ic}, rate_ratio,
+              factors {id(row): factor on the occupancy-scaled alpha},
+              steps [text]}],
+      moment, relax {dE_eV, tau_s, note}, p_mag, notes.
+    One case when the sign of the isomer's moment is known, else one per F."""
+    if electrons != 1:
+        return None
+    from . import hyperfine as hf
+    p_mag = hf.MAGNETIC_P if p_mag is None else float(p_mag)
+    out = {"available": False, "reason": "", "cases": [], "moment": None, "relax": None,
+           "p_mag": p_mag, "notes": []}
+    rows = _dedupe(_icc_data().get(nuclide, []))
+    if not rows:
+        out["reason"] = "no transition data"
+        return out
+    if not any("from_jpi" in r for r in rows):
+        out["reason"] = ("level spins not in core/icc_subshells.csv yet: rebuild the data "
+                         "(python -m core.build_decay_data)")
+        return out
+    iso = [r for r in rows if (r.get("step") or "isomer").strip() != "cascade"]
+    if not iso:
+        out["reason"] = "no transition leaves the isomer"
+        return out
+    jp0 = hf.parse_jpi(iso[0].get("from_jpi"))
+    if jp0 is None:
+        out["reason"] = f"isomer spin '{iso[0].get('from_jpi') or '?'}' unknown or ambiguous in ENSDF"
+        return out
+    i0 = jp0[0]
+    notes = out["notes"]
+    if jp0[2]:
+        notes.append(f"isomer spin {iso[0].get('from_jpi')} tentative in ENSDF")
+    mom = magnetic_moment(nuclide)
+    out["moment"] = mom
+    f_ground = hf.ground_f(i0, mom["mu"]) if (mom and mom["signed"]) else None
+    if mom and mom["signed"]:
+        dE = hf.hfs_splitting_ev(z, i0, mom["mu"])
+        tau = hf.hfs_lifetime_s(z, i0, mom["mu"])
+        if dE and tau:
+            out["relax"] = {"dE_eV": dE, "tau_s": tau,
+                            "note": (f"hyperfine splitting ≈ {dE:.2g} eV, upper state lives "
+                                     f"≈ {tau:.2g} s (estimate scaled from ²⁰⁹Bi⁸²⁺)")}
+            if tau > 0.1:
+                notes.append(f"the upper hyperfine state lives ≈ {tau:.2g} s: the ions may not all "
+                             f"be in the lower state yet, so the true value lies between this and "
+                             f"the statistical one")
+    by_level = {}
+    for k, r in enumerate(rows):
+        lv = _f(r.get("from_keV"))
+        if lv is not None:
+            by_level.setdefault(round(lv, 1), []).append((k, r))
+    iso_k = [(k, r) for k, r in enumerate(rows) if (r.get("step") or "isomer").strip() != "cascade"]
+
+    def level_rows(e):
+        if e is None:
+            return []
+        for key, v in by_level.items():
+            if abs(key - e) <= max(1.0, 0.001 * e):
+                return v
+        return []
+
+    info = {}                                   # row index -> transition data, notes once
+
+    def tdata(k, r):
+        if k in info:
+            return info[k]
+        a_atom, a_one, a_pair = _alphas(r, z, 1)          # a_one: occupancy-scaled (alpha_K / 2)
+        jf, jt = hf.parse_jpi(r.get("from_jpi")), hf.parse_jpi(r.get("to_jpi"))
+        mults, mnote = hf.multipole_shares(r.get("multipolarity"), r.get("mixing_ratio"),
+                                           r.get("k_pure"), _shells(r.get("shells")).get("K"))
+        e_txt = f"{r.get('transition_keV')} keV {r.get('multipolarity') or ''}".strip()
+        ok = jf is not None and jt is not None and mults is not None
+        if mnote:
+            notes.append(mnote)
+        if not ok:
+            why = ("spins unknown" if (jf is None or jt is None) else mnote)
+            notes.append(f"{e_txt}: {why}; statistical (occupancy) value used and the hyperfine "
+                         f"state not followed below it")
+        for j in (jf, jt):
+            if j is not None and j[2]:
+                notes.append(f"{e_txt}: spin {r.get('from_jpi')} → {r.get('to_jpi')} "
+                             f"includes tentative values")
+        w = _f(r.get("gamma_ri"))
+        if w is None and _f(r.get("gamma_ti")) is not None and a_atom is not None:
+            w = _f(r.get("gamma_ti")) / (1.0 + a_atom)
+        info[k] = {"a_atom": a_atom, "a_one": a_one or 0.0, "a_pair": a_pair, "w": w,
+                   "ok": ok, "I": jf[0] if jf else None, "If": jt[0] if jt else None,
+                   "mults": mults, "txt": e_txt, "to": _f(r.get("to_keV"))}
+        return info[k]
+
+    def factor(t, F):
+        if F is None or not t["ok"]:
+            return 1.0
+        return sum(ks * hf.f_mult(t["I"], t["If"], kind, L, F, p_mag)
+                   for kind, L, gs, ks in t["mults"])
+
+    def next_pop(t, F):
+        """{F' (None = not followed): p} after a non-converting step."""
+        if F is None or not t["ok"]:
+            return {None: 1.0}
+        out_ = {}
+        for F2 in hf.f_values(t["If"]):
+            p = sum(gs * float(hf.recouple(t["I"], t["If"], L, F, F2))
+                    for kind, L, gs, ks in t["mults"])
+            if p > 0:
+                out_[F2] = out_.get(F2, 0.0) + p
+        return out_ or {None: 1.0}
+
+    def weights(trs):
+        ts = [(k, r, tdata(k, r)) for k, r in trs]
+        ws = [t["w"] for _, _, t in ts]
+        if len(ts) == 1 and ws[0] is None:
+            ws = [1.0]
+        return [(k, r, t, w or 0.0) for (k, r, t), w in zip(ts, ws)]
+
+    memo = {}
+
+    def walk(level_e, F, depth):
+        """Probability that the ion stays at its charge below this level."""
+        key = (round(level_e, 1) if level_e is not None else None, F)
+        if key in memo:
+            return memo[key]
+        trs = level_rows(level_e)
+        if not trs or depth > 40:
+            return 1.0
+        ws = weights(trs)
+        tot = sum(w * (1 + t["a_one"] * factor(t, F) + t["a_pair"]) for _, _, t, w in ws)
+        if tot <= 0:
+            return 1.0
+        stay = 0.0
+        for k, r, t, w in ws:
+            if w <= 0:
+                continue
+            a = t["a_one"] * factor(t, F)
+            p_keep = w * (1 + t["a_pair"]) / tot           # gamma or pair: electron stays
+            if t["to"] is None:
+                stay += p_keep
+                continue
+            for F2, q in next_pop(t, F).items():
+                stay += p_keep * q * walk(t["to"], F2, depth + 1)
+        memo[key] = stay
+        return stay
+
+    def forbidden_check(t, F):
+        """Note when the leading wave of a magnetic multipole cannot convert from F:
+        the result then rests on the weaker wave alone (the share setting)."""
+        for kind, L, gs, ks in t["mults"]:
+            if kind != "M" or ks < 0.5:
+                continue
+            lead = float(hf.f_wave(t["I"], t["If"], L, hf.Fr(L) - hf.HALF, F))
+            if lead == 0:
+                notes.append(f"{t['txt']} from F = {F}: the leading electron wave cannot convert "
+                             f"(angular momentum), so its conversion comes only from the weaker "
+                             f"wave and depends on the leading-wave share setting")
+
+    cases = [f_ground] if f_ground is not None else hf.f_values(i0)
+    ws_iso = weights(iso_k)
+    if any(t["a_atom"] is None for _, _, t, _ in ws_iso):
+        out["reason"] = "conversion coefficient of an isomeric transition unknown"
+        return out
+    den_atom = sum(w * (1 + t["a_atom"]) for _, _, t, w in ws_iso)
+    for F in cases:
+        res = {"gamma": 0.0, "pair": 0.0, "ic1": 0.0, "ic2": 0.0, "cascade_ic": 0.0}
+        tot = sum(w * (1 + t["a_one"] * factor(t, F) + t["a_pair"]) for _, _, t, w in ws_iso)
+        steps, facs = [], {}
+        for k, r, t, w in ws_iso:
+            if w <= 0:
+                continue
+            fac = factor(t, F)
+            facs[id(r)] = fac
+            a = t["a_one"] * fac
+            p = w / tot
+            res["ic1"] += p * a
+            for kind, pk in (("gamma", p * 1.0), ("pair", p * t["a_pair"])):
+                if pk <= 0:
+                    continue
+                if t["to"] is None:
+                    res[kind] += pk
+                    continue
+                below = sum(q * walk(t["to"], F2, 1) for F2, q in next_pop(t, F).items())
+                res[kind] += pk * below
+                res["ic1"] += pk * (1 - below)
+                res["cascade_ic"] += pk * (1 - below)
+            if t["ok"]:
+                steps.append(f"{t['txt']}: factor {fac:.3g} on α_K/2")
+                forbidden_check(t, F)
+        # cascade factors from the dominant path, for the notes
+        seen = set()
+
+        def describe(level_e, pop, depth=0):
+            for k, r in level_rows(level_e):
+                t = tdata(k, r)
+                if k in seen or not t["ok"] or depth > 10:
+                    continue
+                seen.add(k)
+                fs = [(F2, q) for F2, q in pop.items() if F2 is not None and q > 1e-9]
+                if fs:
+                    eff = sum(q * factor(t, F2) for F2, q in fs) / sum(q for _, q in fs)
+                    for F2, q in fs:
+                        if q > 0.1:
+                            forbidden_check(t, F2)
+                    pops = ", ".join(f"F = {F2} {100 * q:.0f} %" for F2, q in fs)
+                    steps.append(f"{t['txt']} (cascade; {pops}): mean factor {eff:.3g} on α_K/2")
+                    nxt = {}
+                    for F2, q in fs:
+                        for F3, q3 in next_pop(t, F2).items():
+                            nxt[F3] = nxt.get(F3, 0.0) + q * q3
+                    if t["to"] is not None:
+                        describe(t["to"], nxt, depth + 1)
+
+        for k, r, t, w in ws_iso:
+            if t["to"] is not None and t["ok"]:
+                describe(t["to"], next_pop(t, F))
+        if f_ground is not None:
+            label = f"F = {F}"
+        else:
+            sign = ">" if (i0 > 0 and F == i0 - hf.HALF) else "<"
+            label = f"F = {F} (if μ {sign} 0)" if i0 > 0 else f"F = {F}"
+        out["cases"].append({"F": str(F), "label": label, "ion": res,
+                             "rate_ratio": tot / den_atom if den_atom > 0 else None,
+                             "factors": facs, "steps": steps})
+    out["available"] = True
+    if mom is None:
+        notes.append(f"no magnetic moment known for {nuclide} (add one to core/nuclear_moments.csv): "
+                     f"both hyperfine states shown")
+    elif not mom["signed"]:
+        notes.append(f"the sign of {nuclide}'s magnetic moment is not known ({mom['text']}): both "
+                     f"hyperfine states shown")
+    if p_mag < 1:
+        notes.append(f"magnetic transitions: {100 * p_mag:.0f} % of α_K in the leading electron "
+                     f"wave (j = L − ½)")
+    notes.append("hyperfine values: leading-order partial waves (electron spin a spectator; "
+                 "electric multipoles unchanged), multipole interference left out")
+    out["notes"] = list(dict.fromkeys(notes))
+    return out
+
+
 def ion_conversion(nuclide, z, electrons):
     """Internal conversion of the isomeric transition(s) of `nuclide` in an
     ion with `electrons` bound electrons.
@@ -596,8 +875,10 @@ def _pct(x):
     return f"{x:.2g} %"
 
 
-def decay_table(ion):
-    """Decay channels of an ion ('m186Hf72+').
+def decay_table(ion, p_mag=None):
+    """Decay channels of an ion ('m186Hf72+').  p_mag: share of alpha_K in the
+    leading electron wave of magnetic transitions for the H-like hyperfine
+    values (None = core/hyperfine.MAGNETIC_P).
 
     Returns {ion, nuclide, Z, A, q, electrons, t_half, br (NUBASE text),
     rows, notes, data_status}.  Each row:
@@ -659,6 +940,44 @@ def decay_table(ion):
                     out["t_half_ion_note"] += (f". Uncertainty (68 %, Monte Carlo, {MC_SAMPLES} "
                                                f"samples) from: {parts or 'none'}")
     out["it_conversion"] = {k: v for k, v in (itc or {}).items() if k != "items"} or None
+
+    # H-like: the same from a single hyperfine state (core/hyperfine.py), side by side
+    hf_cases = []
+    if e == 1 and itc and itc.get("items"):
+        try:
+            hfc = hyperfine_cascade(p["nuclide"], z, e, p_mag)
+        except Exception as exc:            # never lose the table over this
+            hfc = {"available": False, "reason": f"not calculated: {exc}", "cases": [],
+                   "notes": []}
+        if hfc is not None:
+            out["hyperfine"] = {k: v for k, v in hfc.items() if k != "cases"}
+            out["hyperfine"]["cases"] = [{k: v for k, v in c.items() if k != "factors"}
+                                         for c in hfc["cases"]]
+            if not hfc["available"]:
+                out["notes"].append("Hyperfine (H-like) values not calculated: " + hfc["reason"])
+            for c in hfc["cases"]:
+                hc = {"label": c["label"], "ion": c["ion"], "scale": None, "t": None}
+                it_pct = None
+                if "IT" in by_mode:
+                    it_pct = by_mode["IT"]["value"] if by_mode["IT"]["rel"] in ("=", "~") else None
+                    if it_pct is None and len([b for b in modes if b["mode"] not in _PART_OF]) == 1:
+                        it_pct = 100.0
+                r_ = c["rate_ratio"]
+                if it_pct is not None and r_ is not None:
+                    tot_ion = it_pct * r_ + (100.0 - it_pct)
+                    hc["scale"] = {"IT": 100.0 * r_ / tot_ion if it_pct else 0.0,
+                                   "other": 100.0 / tot_ion}
+                    itc_hf = dict(itc, rate_ratio=r_,
+                                  items=[dict(it, hf=c["factors"].get(id(it["row"]), 1.0))
+                                         for it in itc["items"]])
+                    try:
+                        hc["t"] = ion_halflife(p["nuclide"], itc_hf, by_mode)
+                    except Exception:
+                        hc["t"] = None
+                hf_cases.append(hc)
+            out["t_half_ion_hf"] = [{"label": h["label"], "text": h["t"]["text"],
+                                     "value": h["t"]["value"], "lo": h["t"]["lo"],
+                                     "hi": h["t"]["hi"]} for h in hf_cases if h["t"]]
     if not out.get("t_half_ion_unc"):
         out["t_half_ion_reason"] = _no_ion_reason(p["nuclide"], out["br"], by_mode, itc)
         if "IT" in by_mode:
@@ -670,6 +989,7 @@ def decay_table(ion):
             continue                           # shown inside B+ as its EC / beta+ shares
         chans = _channels_for(mode)
         mode_pct = b["value"] if b["rel"] in ("=", "~") else None
+        mode_pct0 = mode_pct
         pct_text = br_text(b)
         if scale is not None and mode_pct is not None:
             f_ = scale["IT"] if mode == "IT" else scale["other"]
@@ -735,6 +1055,22 @@ def decay_table(ion):
                     ex = _f(tab.loc[d_nuc, "E_x"]) if flag else 0.0
                 src_row = (r.get("source") or "") if r is not None else ""
                 exists = d_nuc in tab.index
+                prob_hf = []
+                if hf_cases and prob is not None and mode_pct0 is not None and not reason:
+                    key = {"gamma": "gamma", "ic": "ic1", "ic2": "ic2", "pair": "pair"}.get(split)
+                    for h in hf_cases:
+                        if h["scale"] is None:
+                            continue
+                        sh_ = (h["ion"][key] if (mode == "IT" and key) else share)
+                        f_ = h["scale"]["IT"] if mode == "IT" else h["scale"]["other"]
+                        if sh_ is None:
+                            continue
+                        ph = mode_pct0 * f_ * sh_ * ((feed / 100.0) if feed is not None else 1.0)
+                        prob_hf.append({"label": h["label"], "prob": ph})
+                    if prob_hf and (mode == "IT" or any(abs(x["prob"] - prob) > 0.005
+                                                        for x in prob_hf)):
+                        split_text = "; ".join(x for x in (split_text, "hyperfine " + ", ".join(
+                            f"{x['label']}: {_pct(x['prob'])}" for x in prob_hf)) if x)
                 out["rows"].append({
                     **base, "channel": label,
                     "daughter": ion_name(d_nuc, qd) if (d_nuc and exists and not reason) else None,
@@ -745,7 +1081,7 @@ def decay_table(ion):
                     "prob": prob,
                     "prob_text": (_pct(prob) if prob is not None else
                                   "0 %" if reason and needs == "electron" else "unknown"),
-                    "split_text": split_text,
+                    "split_text": split_text, "prob_hf": prob_hf,
                     "feed_text": (f"{_pct(feed)} of {MODE_NAMES.get(mode, mode)} ends in "
                                   f"{'the g.s.' if not flag else 'this isomer'}"
                                   if feed is not None else
@@ -762,6 +1098,21 @@ def decay_table(ion):
                             f"{ION_ICC_MODEL_UNC:.0%} for scaling neutral-atom coefficients "
                             f"to the ion.")
         out["notes"] += u["notes"]
+    hfo = out.get("hyperfine") or {}
+    if hfo.get("available"):
+        txt = ("Hyperfine (H-like, one 1s electron in a single hyperfine state, shown next to the "
+               "statistical values): ")
+        parts = []
+        for c, h in zip(hfo["cases"], hf_cases):
+            t_ = f", ion T½ {h['t']['text']}" if h.get("t") else ""
+            parts.append(f"{c['label']}: {_pct(100 * c['ion']['gamma'])} without conversion{t_} "
+                         f"[{'; '.join(c['steps'])}]")
+        out["notes"].append(txt + " · ".join(parts))
+        if hfo.get("moment"):
+            out["notes"].append(f"Magnetic moment of {p['nuclide']}: {hfo['moment']['text']}")
+        if hfo.get("relax"):
+            out["notes"].append("Hyperfine relaxation: " + hfo["relax"]["note"])
+        out["notes"] += hfo.get("notes") or []
     if itc:
         if itc.get("label"):
             out["notes"].append("IT conversion: " + itc["label"] +
@@ -871,7 +1222,7 @@ def _it_samples(itc, rng, n, on):
             delta = sum(draw[k] - sh[k] for k in sh)
             a_atom = it["a_atom"] + delta
             a_ion = (sum(draw.get(name, 0.0) * f for name, f in it["fracs"]) * model
-                     if e else np.zeros(n))
+                     * it.get("hf", 1.0) if e else np.zeros(n))
         else:                              # bare ion with only the total known
             unc = _unc(r, "alpha_total_unc") if r.get("alpha_total") else _unc(r, "cc_ensdf_unc")
             a_atom = _draw(rng, it["a_atom"], unc if vary_b else None, n)

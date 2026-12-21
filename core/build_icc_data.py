@@ -28,9 +28,10 @@ OUT_FILE = os.path.join(_HERE, "icc_subshells.csv")
 NUBASE_FILE = os.path.join(_HERE, "nubase_4.mas20")
 DEFAULT_BRICC = os.path.join(os.path.expanduser("~"), "Applications", "BrIcc")
 
-COLUMNS = ["parent", "parent_ex_keV", "step", "from_keV", "to_keV", "transition_keV", "transition_unc", "multipolarity",
+COLUMNS = ["parent", "parent_ex_keV", "step", "from_keV", "to_keV", "from_jpi", "to_jpi",
+           "transition_keV", "transition_unc", "multipolarity",
            "mixing_ratio", "mixing_unc", "gamma_ri", "gamma_ri_unc", "gamma_ti", "cc_ensdf",
-           "cc_ensdf_unc", "alpha_total", "alpha_total_unc", "shells", "shells_unc",
+           "cc_ensdf_unc", "alpha_total", "alpha_total_unc", "shells", "shells_unc", "k_pure",
            "source", "notes"]
 # subshells in BrIcc's names; core/decay_modes.py fills them in this order
 SUBSHELLS = ["K", "L1", "L2", "L3", "M1", "M2", "M3", "M4", "M5",
@@ -49,11 +50,14 @@ HEADER = """\
 #                       "cascade" (below it: only changes the daughter's charge)
 #   from_keV, to_keV    level the transition leaves / ends on (ENSDF energies;
 #                       to_keV empty when that level is not found)
+#   from_jpi, to_jpi    spin and parity of those levels (ENSDF J field, as written)
 #   gamma_ri, gamma_ti  ENSDF relative gamma / total intensity of the transition
 #   cc_ensdf            ENSDF total conversion coefficient
 #   alpha_total         BrIcc total conversion coefficient
 #   shells              BrIcc coefficient per subshell, "K=0.0942;L1=0.01834;..."
 #                       (empty: BrIcc could not be used, see notes)
+#   k_pure              mixed transitions only: BrIcc K coefficient of each pure
+#                       multipole, "M1=0.2131;E2=0.0546" (core/hyperfine.py)
 #   *_unc               absolute 1-sigma uncertainties (ENSDF / BrIcc; BrIcc's include
 #                       the transition-energy and mixing-ratio uncertainties);
 #                       asymmetric ones as "+a-b"; shells_unc like shells
@@ -226,6 +230,7 @@ def build(transitions, exe, origin, out=OUT_FILE, log=print):
         mixing = _num(g.get("MR")) if g.get("MR") else None
         notes = [note] if note else []
         shells, total, uncs, total_unc = {}, None, {}, None
+        k_pure = {}
         if g.get("E") is None or z is None:
             notes.append("transition energy unknown")
         elif mult:
@@ -239,6 +244,18 @@ def build(transitions, exe, origin, out=OUT_FILE, log=print):
                     cache[key] = ({}, None, [f"BrIcc failed: {exc}"], {}, None)
             shells, total, msgs, uncs, total_unc = cache[key]
             notes += msgs
+            k_pure = {}
+            if "+" in mult:                  # K of each pure multipole (hyperfine factors)
+                for part in mult.split("+"):
+                    pk = (z, g.get("Etext"), g.get("DE"), part, None, None)
+                    if pk not in cache:
+                        try:
+                            cache[pk] = run_briccs(exe, z, g["E"], part, None,
+                                                   e_text=g.get("Etext"), de=g.get("DE"))
+                        except Exception as exc:
+                            cache[pk] = ({}, None, [f"BrIcc failed: {exc}"], {}, None)
+                    if "K" in cache[pk][0]:
+                        k_pure[part] = cache[pk][0]["K"]
             if "+" in mult and mixing is None:
                 notes.append("mixing ratio not in ENSDF: BrIcc's assumed value used")
             if shells:
@@ -248,6 +265,7 @@ def build(transitions, exe, origin, out=OUT_FILE, log=print):
             "step": g.get("step") or "isomer",
             "from_keV": "" if g.get("from_keV") is None else f"{g['from_keV']:g}",
             "to_keV": "" if g.get("to_keV") is None else f"{g['to_keV']:g}",
+            "from_jpi": g.get("from_jpi") or "", "to_jpi": g.get("to_jpi") or "",
             "transition_keV": g.get("Etext") or (f"{g['E']:g}" if g.get("E") is not None else ""),
             "transition_unc": unc_text(abs_unc(g.get("Etext"), g.get("DE"))),
             "multipolarity": g.get("M") or "", "mixing_ratio": g.get("MR") or "",
@@ -260,6 +278,8 @@ def build(transitions, exe, origin, out=OUT_FILE, log=print):
             "alpha_total": _fmt(total), "alpha_total_unc": unc_text(total_unc),
             "shells": ";".join(f"{s}={shells[s]:.4g}" for s in SUBSHELLS if s in shells),
             "shells_unc": ";".join(f"{s}={unc_text(uncs[s])}" for s in SUBSHELLS if s in uncs),
+            "k_pure": ";".join(f"{m}={v:.4g}" for m, v in k_pure.items())
+            if len(k_pure) > 1 else "",
             "source": g["source"] + (" + BrIcc (BrIccFO)" if shells else ""),
             "notes": "; ".join(dict.fromkeys(n for n in notes if n)),
         })

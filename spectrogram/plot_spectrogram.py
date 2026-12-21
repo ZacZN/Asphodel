@@ -287,7 +287,12 @@ def decay_modes_request(body, state):
     h = int(body.get("h") or 0)
     if state.get("file_sum") is None:
         raise ValueError("no file loaded")
-    t = decay_modes.decay_table(ion)
+    hf_p = read_prefs().get("hfP")
+    try:
+        hf_p = None if hf_p in (None, "") else min(1.0, max(0.0, float(hf_p)))
+    except (TypeError, ValueError):
+        hf_p = None
+    t = decay_modes.decay_table(ion, hf_p)
     s = parse_sim_settings(sim_prefs())
     freq, sum_all = state["file_freq"], state["file_sum"]
     ref_freq = float(freq[int(np.nanargmax(sum_all))])
@@ -1718,6 +1723,8 @@ async function runBranchingFit() {
       if (!(ss > 0) || !(sn >= 1 && sn <= 50 && sn === Math.round(sn)))
         throw new Error('box width scan: step must be > 0 Hz and steps 1 – 50');
     }
+    var hfP = document.getElementById('brHfP').value.trim();
+    if (hfP !== '' && !(+hfP >= 0 && +hfP <= 1)) throw new Error('hyperfine leading-wave share must be between 0 and 1');
     if (g === '' && daughters.some(function(d) { return d.thalf !== ''; }))
       throw new Error('fill in γ: it turns the daughter T½ into the lab frame (or clear the T½ boxes)');
     var payload = {
@@ -1730,7 +1737,8 @@ async function runBranchingFit() {
       widthScan: document.getElementById('brScan').checked
         ? [+document.getElementById('brScanStep').value, Math.round(+document.getElementById('brScanN').value)]
         : null,
-      titleFull: document.getElementById('decayTitleBoxR').value.trim() || null
+      titleFull: document.getElementById('decayTitleBoxR').value.trim() || null,
+      hfP: hfP !== '' ? +hfP : null
     };
     var r = await fetch('/run-branching-fit', {method: 'POST', headers: {'Content-Type': 'application/json'},
                                                body: JSON.stringify(payload)});
@@ -2802,6 +2810,10 @@ function _dmRender() {
     (d.t_half ? '  ·  T½ ' + _dmEsc(d.t_half) + (d.t_half_ion ? ' (atom)' : '') : '') +
     (d.t_half_ion ? '  ·  <b title="' + _dmEsc(d.t_half_ion_note || '') + '">≈ ' +
                     _dmEsc(d.t_half_ion) + ' (this ion)</b>' : '') +
+    (d.t_half_ion_hf || []).map(function(x) {
+      return '  ·  <span title="hyperfine: H-like ion in a single hyperfine state (see the notes)">≈ ' +
+             _dmEsc(x.text) + ' (hyperfine ' + _dmEsc(x.label) + ')</span>';
+    }).join('') +
     '  ·  NUBASE: ' + _dmEsc(d.br || 'none') + '</span>';
   var back = document.getElementById('dmBack');
   if (DM_NAV) {
@@ -3219,6 +3231,8 @@ def branching_pane_html(prefs):
     scan_on = "checked" if prefs.get("brScan") else ""
     scan_step = prefs.get("brScanStep") or 200
     scan_n = prefs.get("brScanN") or 6
+    hf_p = prefs.get("hfP")
+    hf_p = 1 if hf_p in (None, "") else hf_p
     return f"""    <div class="sim-body dpane" id="dpaneR" role="tabpanel" aria-labelledby="dtabR" style="display:none;">
     <div class="opt-grp box-row" title="Box around the PARENT peak: fitted on its own as A·e^(-t/τ) + C">
       <span>Parent Box</span>
@@ -3274,6 +3288,11 @@ def branching_pane_html(prefs):
       <span>Steps</span>
       <input type="number" id="brScanN" min="1" max="50" step="1" value="{scan_n}" style="width:60px;"
              oninput="savePref('brScanN', this.value)">
+    </div>
+    <div class="opt-grp" title="Expected branches of a hydrogen-like parent are also worked out for a single hyperfine state (core/hyperfine.py), next to the statistical value. Magnetic transitions convert mainly through the electron wave j = L − ½; this is the share of α_K put in it (1 = all; the rest goes to j = L + ½). Electric transitions are not changed. Also used by the Decay Modes tab.">
+      <span>Hyperfine: Magnetic Leading-Wave Share</span>
+      <input type="number" id="brHfP" min="0" max="1" step="0.01" value="{hf_p}" style="width:64px;"
+             oninput="savePref('hfP', this.value)">
     </div>
     <div class="opt-grp">
       <button onclick="runDecayFit()">Run Branching Fit</button>
@@ -5143,6 +5162,8 @@ def serve(html, state):
                     if body.get("widthScan"):
                         ws = body["widthScan"]
                         cmd += ["--width-scan", repr(float(ws[0])), str(int(ws[1]))]
+                    if body.get("hfP") is not None:
+                        cmd += ["--hf-p", repr(float(body["hfP"]))]
                     if body.get("titleFull"):
                         cmd += ["--title-full", str(body["titleFull"])]
                     fid   = str(next(_fit_ids))
@@ -5291,7 +5312,7 @@ def serve(html, state):
                                         "parentMin", "parentMax", "bars3d", "fullOpen", "colorscale", "decayRegion",
                                         "heatColorscale", "solidColor",
                                         "logPlot", "residuals", "srchWidth",
-                                        "gammaB", "hideParams", "hideParamsB", "gammaR", "brCompareBl", "regFullTime", "brScan", "brScanStep", "brScanN",
+                                        "gammaB", "hideParams", "hideParamsB", "gammaR", "brCompareBl", "regFullTime", "brScan", "brScanStep", "brScanN", "hfP",
                                         "fitGrowth"):
                         raise ValueError(f"unknown pref key: {pref_key!r}")
                     with _PREFS_LOCK:

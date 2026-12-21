@@ -85,6 +85,10 @@ def parse_args(argv=None):
                    help="also refit while widening each box's outer edge (the edge away from "
                         "the other boxes) by 1..N × STEP_HZ, one box at a time; plotted in a "
                         "second window (A and b against the extra width)")
+    p.add_argument("--hf-p", type=float, default=None, metavar="P",
+                   help="H-like parent: share of alpha_K in the leading electron wave of "
+                        "magnetic transitions for the hyperfine expected values (0..1; "
+                        "default core/hyperfine.MAGNETIC_P = 1)")
     p.add_argument("--tmin", type=float, default=None)
     p.add_argument("--tmax", type=float, default=None)
     p.add_argument("--time-avg", type=int, default=None)
@@ -342,17 +346,38 @@ def _charge(ion):
         return None
 
 
-def expected_branches(parent_ion, daughter_ions):
+def expected_branches(parent_ion, daughter_ions, p_mag=None, hf_out=None):
     """{daughter ion: (expected % for this ion or None, how)} from the decay
-    table of the parent (all channels leading to that ion, summed)."""
+    table of the parent (all channels leading to that ion, summed).
+    hf_out: if a dict, filled with {daughter ion: [{label, pct}]}, the same
+    for an H-like parent in a single hyperfine state (core/hyperfine.py), and
+    "_notes": [text]."""
     out = {d: (None, "") for d in daughter_ions}
     if not parent_ion:
         return out, ""
     try:
         from core import decay_modes
-        t = decay_modes.decay_table(parent_ion)
+        t = decay_modes.decay_table(parent_ion, p_mag)
     except Exception as exc:
         return out, f"no expected values: {exc}"
+    if hf_out is not None:
+        hfo = t.get("hyperfine") or {}
+        if hfo.get("available"):
+            for d in daughter_ions:
+                rows = [r for r in t["rows"] if r.get("daughter") and r["daughter"] == d]
+                sums = {}
+                for r in rows:
+                    for x in r.get("prob_hf") or []:
+                        sums[x["label"]] = sums.get(x["label"], 0.0) + x["prob"]
+                if rows and all(r.get("prob_hf") for r in rows):
+                    hf_out[d] = [{"label": k, "pct": v} for k, v in sums.items()]
+            hf_out["_notes"] = (["Hyperfine expected values (filled grey diamond / hexagon): the "
+                                 "H-like parent in a single hyperfine state (core/hyperfine.py)."]
+                                + ([f"Magnetic moment: {hfo['moment']['text']}."]
+                                   if hfo.get("moment") else [])
+                                + [n[:1].upper() + n[1:] + "." for n in hfo.get("notes") or []])
+        elif hfo:
+            hf_out["_notes"] = [f"Hyperfine values not calculated: {hfo.get('reason')}."]
     for d in daughter_ions:
         rows = [r for r in t["rows"] if r.get("daughter") and r["daughter"] == d]
         if not rows:
@@ -422,7 +447,9 @@ def run(args):
         fits[0]["scan"] = width_scan(args, fits, integrate, freq, power)
 
     par = fits[0]
-    exp, exp_note = expected_branches(par["ion"], [f["ion"] for f in fits[1:] if f["ion"]])
+    hf_exp = {}
+    exp, exp_note = expected_branches(par["ion"], [f["ion"] for f in fits[1:] if f["ion"]],
+                                      getattr(args, "hf_p", None), hf_exp)
     g = args.gamma
     ln2 = np.log(2)
     rows = []
@@ -458,11 +485,15 @@ def run(args):
                 row["variants"].append(vv)
             e = exp.get(f["ion"], (None, ""))
             row["expected_pct"], row["expected_how"] = e
+            if hf_exp.get(f["ion"]):
+                row["expected_hf"] = hf_exp[f["ion"]]
         if bg:
             row["backgrounds"] = [b["rows"][len(rows)] for b in bg]
         rows.append(row)
     if hl_notes:
         exp_note = "  ".join(([exp_note] if exp_note else []) + hl_notes)
+    if hf_exp.get("_notes"):
+        exp_note = "  ".join(([exp_note] if exp_note else []) + hf_exp["_notes"])
     return fits, rows, exp_note
 
 
@@ -691,7 +722,9 @@ def report(rows, gamma):
             ex = r.get("expected_pct")
             print(f"          A/A_P = {_pct(r['ratio_raw'], r['ratio_raw_err'])}; "
                   f"q²-corrected b = {_pct(r['branch'], r['branch_err'])}; "
-                  f"expected {f'{ex:.3g} %' if ex is not None else '–'}")
+                  f"expected {f'{ex:.3g} %' if ex is not None else '–'}"
+                  + "".join(f"; hyperfine {x['label']}: {x['pct']:.3g} %"
+                            for x in r.get("expected_hf") or []))
             if len(r.get("variants", [])) > 1:
                 print("          with each known daughter T½:")
                 for v in r["variants"]:
@@ -842,6 +875,10 @@ def plot(args, fits, rows, exp_note):
         if r.get("expected_pct") is not None:
             ax2.plot([x + 0.22], [r["expected_pct"]], "s", color=GREY, ms=8,
                      label="Expected (this ion)" if x == 0 else None)
+        for j, hx in enumerate(r.get("expected_hf") or []):
+            lab = f"Expected, hyperfine {hx['label']}"
+            ax2.plot([x + 0.32 + 0.08 * j], [hx["pct"]], "Dh"[j % 2], color=GREY, ms=7,
+                     label=lab if lab not in ax2.get_legend_handles_labels()[1] else None)
     ax2.set_xticks(xs)
     ax2.set_xticklabels([fmt(r["box"] + ("\n" + r["ion"] if r["ion"] else "")) for r in d],
                         fontsize=9)

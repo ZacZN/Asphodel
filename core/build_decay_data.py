@@ -19,6 +19,10 @@ What it does not give, and this file adds (core/decay_modes.py reads it):
     transition(s) leaving the isomer (total conversion coefficients CC of the
     G records in the adopted levels; these are NEUTRAL-ATOM values).
 
+Also written: core/nuclear_moments.csv (magnetic moments of NUBASE states,
+MOMM1 of the adopted levels) and, with BrIcc, core/icc_subshells.csv (with the
+spins of the levels each transition connects, for core/hyperfine.py).
+
 One CSV row per (parent state, decay mode, daughter state).  Rows whose
 "source" column is "manual" are yours: they are never changed by a rebuild,
 and a manual row for a (parent, mode) replaces every ENSDF row of that
@@ -197,6 +201,11 @@ def iter_datasets(text):
         yield block
 
 
+# "MOMM1=+1.876 5 (1985Ne06,2005St24)" on a level continuation record
+_MOMM1_RE = re.compile(r"MOMM1\s*=\s*([-+]?\d*\.?\d+(?:E[-+]?\d+)?)(?:\s+(\d+|\+\d+-\d+))?"
+                       r"\s*(\([^)]*\))?", re.I)
+
+
 def parse_dataset(lines):
     """One data set -> dict: nucid (A, Sym), dsid, dsref, parent {nucid, E,
     offset}, levels [{E, offset, gammas [{E, RI, CC, TI}], feed {IB, IE, TI, IA}}]."""
@@ -211,6 +220,11 @@ def parse_dataset(lines):
         if cont not in " 1":                 # continuation records
             if rt == " " and not ds["levels"] and cont.isdigit():
                 ds["dsid"] += " " + _f(ln, 10, 39)
+            elif rt == "L" and cur is not None and "MOMM1" in ln:
+                m = _MOMM1_RE.search(ln[9:])
+                if m and cur.get("MOMM1") is None:
+                    cur["MOMM1"], cur["DMOMM1"] = m.group(1), (m.group(2) or "")
+                    cur["MOMM1ref"] = (m.group(3) or "").strip()
             continue
         if c7 == "P" or c7 == "p":           # PN record
             continue
@@ -220,7 +234,8 @@ def parse_dataset(lines):
                             "T": _f(ln, 40, 49)}
         elif rt == "L":
             e, off = _energy(_f(ln, 10, 19))
-            cur = {"E": e, "offset": off, "T": _f(ln, 40, 49), "gammas": [], "feed": None}
+            cur = {"E": e, "offset": off, "T": _f(ln, 40, 49), "J": _f(ln, 22, 39),
+                   "gammas": [], "feed": None}
             ds["levels"].append(cur)
         elif rt == "G" and cur is not None:
             e, _ = _energy(_f(ln, 10, 19))
@@ -406,9 +421,11 @@ def _ex(states, flag):
     return None
 
 
-def build_rows(sources, log=print, it_out=None):
+def build_rows(sources, log=print, it_out=None, moments_out=None):
     """Rows of decay_data.csv.  it_out: if a list, filled with the transitions
-    leaving each isomer (for the BrIcc step: core/icc_subshells.csv)."""
+    leaving each isomer (for the BrIcc step: core/icc_subshells.csv).
+    moments_out: if a list, filled with the magnetic moments (MOMM1) ENSDF's
+    adopted levels give for NUBASE states (core/nuclear_moments.csv)."""
     nub = nubase_states()
     adopted = {}                             # nucid -> levels
     decays = []                              # (kind, ds)
@@ -524,10 +541,76 @@ def build_rows(sources, log=print, it_out=None):
                                        "parent_ex_keV": ex, **g,
                                        "from_keV": levels[i_lv]["E"],
                                        "to_keV": None if end is None else levels[end]["E"],
+                                       "from_jpi": levels[i_lv].get("J", ""),
+                                       "to_jpi": "" if end is None else levels[end].get("J", ""),
                                        "step": step, "source": srcname})
                 break
+    if moments_out is not None:
+        moments_out.extend(moment_rows(adopted, nub))
     log(f"{len(rows)} rows")
     return rows
+
+
+def moment_rows(adopted, nub):
+    """Magnetic moments of NUBASE states (ground states and isomers) from the
+    MOMM1 records of ENSDF's adopted levels."""
+    out = []
+    for nuc, states in nub.items():
+        levels = adopted.get(nuc)
+        if not levels:
+            continue
+        scheme = Scheme(levels, states)
+        for flag, ex, _ in states:
+            if ex is None:
+                continue
+            j = scheme.find(ex, "", 0.5 if not flag else max(2.0, 0.003 * ex))
+            if j is None or levels[j].get("MOMM1") is None:
+                continue
+            lv = levels[j]
+            u = icc.abs_unc(lv["MOMM1"], lv.get("DMOMM1"))
+            out.append({"nuclide": _name(flag, nuc), "ex_keV": f"{ex:g}" if flag else "0",
+                        "jpi": lv.get("J", ""), "mu_nm": lv["MOMM1"],
+                        "mu_unc": icc.unc_text(u),
+                        "source": "ENSDF ADOPTED LEVELS",
+                        "notes": lv.get("MOMM1ref", "")})
+    return out
+
+
+MOMENTS_FILE = os.path.join(_HERE, "nuclear_moments.csv")
+MOMENT_COLUMNS = ["nuclide", "ex_keV", "jpi", "mu_nm", "mu_unc", "source", "notes"]
+MOMENTS_HEADER = """\
+# Asphodel: magnetic dipole moments of ground states and isomers (read by
+# core/decay_modes.py: the sign sets which hyperfine state an H-like ion relaxes
+# to, see core/hyperfine.py).  Rows from ENSDF's adopted levels (MOMM1) are
+# rewritten by core/build_decay_data.py; rows with source "manual" are yours,
+# kept by every rebuild, and replace the ENSDF row of the same nuclide.
+#   nuclide   NUBASE name: 207Tl (ground state), m207Tl (isomer)
+#   mu_nm     magnetic moment in nuclear magnetons, with its sign
+#   mu_unc    absolute 1-sigma uncertainty
+# Example manual row:  m207Tl,1348.18,11/2-,+3.9,0.2,manual,"value and reference here"
+"""
+
+
+def write_moments(rows, path=MOMENTS_FILE, note=""):
+    old = []
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as fh:
+            old = list(csv.DictReader(l for l in fh if not l.startswith("#")))
+    manual = [r for r in old if (r.get("source") or "").strip().lower() == "manual"]
+    keys = {r["nuclide"] for r in manual}
+    rows = manual + [r for r in rows if r["nuclide"] not in keys]
+    rows.sort(key=lambda r: _sort_key({"parent": r["nuclide"], "mode": ""}))
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8", newline="") as fh:
+        fh.write(MOMENTS_HEADER)
+        if note:
+            fh.write(f"# {note}\n")
+        w = csv.DictWriter(fh, fieldnames=MOMENT_COLUMNS, extrasaction="ignore", lineterminator="\n")
+        w.writeheader()
+        for r in rows:
+            w.writerow({k: r.get(k, "") for k in MOMENT_COLUMNS})
+    os.replace(tmp, path)
+    return len(rows), len(manual)
 
 
 def _rows_for(key, pnuc, pflag, pstates, dnuc, nub, acc, ds, kind, ic=None):
@@ -741,12 +824,14 @@ def main(argv=None):
         path, url = download_latest(a.url)
         sources, origin = [path], os.path.basename(url)
     t0 = time.time()
-    trans = []
-    rows = build_rows(sources, it_out=trans)
+    trans, moms = [], []
+    rows = build_rows(sources, it_out=trans, moments_out=moms)
     rows = merge_manual(rows, read_csv(a.out))
     rows.sort(key=_sort_key)
     write_csv(rows, a.out, note=f"built {time.strftime('%Y-%m-%d')} from {origin}")
     print(f"wrote {len(rows)} rows to {a.out} ({time.time() - t0:.0f} s)")
+    n_m, n_man = write_moments(moms, note=f"built {time.strftime('%Y-%m-%d')} from {origin}")
+    print(f"wrote {n_m} magnetic moments ({n_man} manual) to {MOMENTS_FILE}")
     if a.no_bricc:
         return 0
     exe = icc.find_briccs(a.bricc)

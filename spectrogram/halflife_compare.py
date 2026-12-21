@@ -97,6 +97,7 @@ def ion_known(ion):
     parts = ", ".join(f"{k} {100 * f:.0f} %" for k, f in u["parts"])
     return {"value_s": u["value"], "lo_s": u["lo"], "hi_s": u["hi"], "q": t["q"],
             "electrons": t["electrons"], "label": t.get("t_half_ion_note", ""),
+            "hyperfine": t.get("t_half_ion_hf") or [],
             "note": (f"This ion ({t['q']}+): NUBASE2020 with internal conversion scaled to its "
                      f"{t['electrons']} electron{'s' if t['electrons'] != 1 else ''} (BrIcc); "
                      f"68 % interval, Monte Carlo; uncertainty from {parts or 'none'}")}
@@ -132,6 +133,8 @@ def draw(ax, fit, known, unit_override=None, ion=None):
     iv = (ion or {}).get("value_s")
     if iv is not None:
         ys += [ion["lo_s"], ion["hi_s"]]
+    for h in (ion or {}).get("hyperfine") or []:
+        ys += [h["lo"], h["hi"]]
     lo, hi = min(ys), max(ys)
     log = lo > 0 and hi / lo > 30
     if log:
@@ -202,13 +205,23 @@ def draw(ax, fit, known, unit_override=None, ion=None):
             else:
                 txt = f"{iv / scale:.4g} +{up / scale:.2g} −{dn / scale:.2g} {unit}"
             ax.text(2.08, Y(iv), txt, va="center", fontsize=13)
+            # H-like: the same for a single hyperfine state (core/hyperfine.py)
+            for j, h in enumerate(ion.get("hyperfine") or []):
+                x = 2.85 + 0.3 * j
+                ax.errorbar([x], [Y(h["value"])], yerr=[[Y(h["value"] - h["lo"])],
+                                                        [Y(h["hi"] - h["value"])]],
+                            fmt="Dh"[j % 2], color=KNOWN_BAND, mfc="white", ms=8, capsize=6,
+                            elinewidth=1.5, zorder=5, label=f"Hyperfine {h['label']}")
+                ax.text(x, Y(h["hi"]), f"{h['text']}\n{h['label']}", ha="center", va="bottom",
+                        fontsize=9, color="#555")
         else:
             ax.text(2, 0.5, "No ion value\n(see the note below)",
                     ha="center", va="center", fontsize=12, color="#777", style="italic",
                     transform=ax.get_xaxis_transform())
 
     ax.set_ylim(Y(ylim[0]), Y(ylim[1]))
-    ax.set_xlim(*XLIM)
+    n_hf = len((ion or {}).get("hyperfine") or []) if iv is not None else 0
+    ax.set_xlim(XLIM[0], XLIM[1] + (0.3 * n_hf + 0.25 if n_hf else 0))
     ticks = [0, 1] + ([2] if ion is not None else [])
     labels = ["This Fit", known_label + (" Atom" if known_label == "NUBASE2020" else "")
               + (" (Systematics)" if known.get("systematics") else "")]
