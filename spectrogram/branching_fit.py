@@ -994,11 +994,11 @@ def plot(args, fits, rows, exp_note):
     if miss:
         notes.append(fmt("No q²-corrected value for " + ", ".join(miss) +
                          " (ion name missing on that box or on the parent)."))
-    add_notes_button(fig, notes, [0.06, 0.012, 0.09, 0.04])
+    add_notes_button(fig, notes, [0.06, 0.012, 0.09, 0.04], ion=fits[0]["ion"])
     return fig
 
 
-def add_notes_button(fig, notes, rect, title="Branching Fit"):
+def add_notes_button(fig, notes, rect, title="Branching Fit", ion=None):
     """'Fit Notes' button under the plots: opens the model / expected-value notes
     in their own window instead of printing them on the figure."""
     from matplotlib.widgets import Button
@@ -1013,7 +1013,7 @@ def add_notes_button(fig, notes, rect, title="Branching Fit"):
 
     def on_click(_event):
         try:
-            windows.append(show_notes_window(notes, title))
+            windows.append(show_notes_window(notes, title, ion=ion))
         except Exception as exc:
             print(f"Could not open the fit notes: {exc}")
 
@@ -1023,10 +1023,24 @@ def add_notes_button(fig, notes, rect, title="Branching Fit"):
     return btn
 
 
-def show_notes_window(notes, title="Branching Fit", width_in=11.0, fontsize=10):
+def show_notes_window(notes, title="Branching Fit", fontsize=10, ion=None):
     """A window with the notes: one paragraph per group of sentences (separated by two
     spaces in the note strings), word-wrapped by rendered width so mathtext lines fill
-    the window."""
+    the space.  With `ion` (the parent, e.g. m201Au78+), the isomer's level scheme is
+    drawn on the left, each value coloured known / tentative / unknown
+    (core/level_scheme_plot.py)."""
+    scheme_h, n_levels = 0.0, 0
+    if ion:
+        try:
+            from core import level_scheme_plot as lsp
+            data, _why = lsp.scheme_data(ion)
+            n_levels = len(data["levels"]) if data else 0
+            scheme_h = 1.4 + 1.8 * max(1, n_levels - 1) if data else 1.5
+        except Exception as exc:                       # noqa: BLE001
+            print(f"Level scheme not drawn: {exc}")
+            ion = None
+    width_in = 18.0 if ion else 11.0
+    text_x, text_w = (0.47, 0.51) if ion else (0.025, 0.95)
     paras = [p.strip() for n in notes for p in re.split(r"\s{2,}", n) if p.strip()]
     fig = plt.figure(figsize=(width_in, 4))
     try:
@@ -1035,7 +1049,7 @@ def show_notes_window(notes, title="Branching Fit", width_in=11.0, fontsize=10):
         pass
     renderer = fig.canvas.get_renderer()
     probe = fig.text(0, 0, "", fontsize=fontsize)
-    max_px = 0.95 * width_in * fig.dpi
+    max_px = text_w * width_in * fig.dpi
 
     def fits(line):
         probe.set_text(line)
@@ -1054,10 +1068,19 @@ def show_notes_window(notes, title="Branching Fit", width_in=11.0, fontsize=10):
         lines += [cur, ""]
     probe.remove()
     lines = lines[:-1] or ["(no notes)"]
-    h = 0.6 + 0.25 * len(lines)
+    h = max(0.6 + 0.25 * len(lines), scheme_h)
     fig.set_size_inches(width_in, h)
-    fig.text(0.025, 1 - 0.3 / h, "\n".join(lines), va="top", ha="left", fontsize=fontsize,
+    fig.text(text_x, 1 - 0.3 / h, "\n".join(lines), va="top", ha="left", fontsize=fontsize,
              color="#333", linespacing=1.55)
+    if ion:
+        ax = fig.add_axes([0.01, 0.2 / h, 0.45, 1 - 0.45 / h])
+        try:
+            lsp.draw_level_scheme(ax, ion, fmt=df.format_title_mathtext)
+        except Exception as exc:                       # noqa: BLE001
+            ax.set_axis_off()
+            ax.text(0.5, 0.5, f"Level scheme not drawn: {exc}", ha="center", va="center",
+                    transform=ax.transAxes, fontsize=9, color="#9a9a9a", wrap=True)
+        ax.set_title("Decay Path", fontsize=12, loc="left")
     fig.show()
     return fig
 
