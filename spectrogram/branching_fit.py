@@ -765,6 +765,12 @@ def report(rows, gamma):
 # Plot
 # ---------------------------------------------------------------------------
 
+# legend labels of the Branching Ratios panel (matplotlib mathtext)
+LAB_RAW = r"Measured Amplitude Ratio $A_\mathrm{daughter}\,/\,A_\mathrm{parent}$"
+LAB_BRANCH = (r"Measured Branch $(A_\mathrm{daughter}/q_\mathrm{daughter}^2)\,/\,"
+              r"(A_\mathrm{parent}/q_\mathrm{parent}^2)$")
+
+
 def plot(args, fits, rows, exp_note):
     fmt = df.format_title_mathtext
     nb = len(fits)
@@ -852,11 +858,11 @@ def plot(args, fits, rows, exp_note):
         if np.isfinite(r["ratio_raw"]):
             ax2.errorbar([x - 0.15], [100 * r["ratio_raw"]], yerr=[100 * r["ratio_raw_err"]],
                          fmt="o", mfc="white", color=ACCENT, ms=8, capsize=5, elinewidth=1.5,
-                         label="A/A_P (raw)" if x == 0 else None)
+                         label=LAB_RAW if x == 0 else None)
         if r.get("branch") is not None:
             ax2.errorbar([x], [100 * r["branch"]], yerr=[100 * r["branch_err"]], fmt="o",
                          color=ACCENT, ms=8, capsize=5, elinewidth=2,
-                         label="b (q²-corrected)" if x == 0 else None)
+                         label=LAB_BRANCH if x == 0 else None)
         alt = [v for v in r.get("variants", []) if not v["main"] and v.get("branch") is not None]
         for j, v in enumerate(alt):
             mk = {"atom": "D", "ion": "^", "manual": "v"}.get(v["source"], "x")
@@ -874,9 +880,9 @@ def plot(args, fits, rows, exp_note):
                          label=lab if lab not in ax2.get_legend_handles_labels()[1] else None)
         if r.get("expected_pct") is not None:
             ax2.plot([x + 0.22], [r["expected_pct"]], "s", color=GREY, ms=8,
-                     label="Expected (this ion)" if x == 0 else None)
+                     label="Expected, Statistical (BrIcc × Occupancy)" if x == 0 else None)
         for j, hx in enumerate(r.get("expected_hf") or []):
-            lab = f"Expected, hyperfine {hx['label']}"
+            lab = f"Expected, Hyperfine {hx['label']}"
             ax2.plot([x + 0.32 + 0.08 * j], [hx["pct"]], "Dh"[j % 2], color=GREY, ms=7,
                      label=lab if lab not in ax2.get_legend_handles_labels()[1] else None)
     ax2.set_xticks(xs)
